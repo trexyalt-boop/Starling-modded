@@ -650,9 +650,12 @@ pub fn draw_menu(
             .iter()
             .filter(|f| f.category == cat && f.enabled)
             .count();
-        if count > 0 {
-            let text = count.to_string();
-            let tw = HudBatch::text_width(atlas, &text);
+        // Only draw the count badge when it fits beside the label, so a narrow
+        // sidebar does not overlap the two.
+        let text = count.to_string();
+        let tw = HudBatch::text_width(atlas, &text);
+        let label_w = HudBatch::text_width(atlas, cat.display_name());
+        if count > 0 && sidebar_x + 30.0 + label_w + 6.0 < sidebar_x + l.sidebar - tw - 16.0 {
             theme::rounded_rect(
                 batch,
                 atlas,
