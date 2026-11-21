@@ -4402,6 +4402,8 @@ impl Game<'_> {
                     if let Some(pl) = self.player.as_mut() {
                         pl.health.animate_hurt();
                     }
+                    // Auto Jump Reset: this is the hurt, jump for its knockback.
+                    self.mod_menu.combat.note_player_hurt();
                     if let Some(at) = at {
                         let sound = self.remote_hurt_sound(p.source_type);
                         let pitch = 1.0
@@ -6498,6 +6500,12 @@ impl Game<'_> {
             analog: None,
         }
         .with_stick(stick.filter(|_| playing));
+        // W-tap: while the release window is open the sprint key is ignored, so
+        // the sprint state machine and the server (the input packet's sprint
+        // bit) both see the reset rather than re-sprinting on the next tick.
+        if self.mod_menu.registry.is_enabled("w_tap") && self.mod_menu.combat.in_wtap() {
+            keys.sprint = false;
+        }
         // A server's anticheat simulates Java's keys: eight directions at full speed. A stick's
         // own angle and tilt (the touch stick's, a pad's) it refuses move after move
         // (PikaNetwork's game servers): there the stick presses the keys it points at, or
@@ -9379,11 +9387,24 @@ impl Game<'_> {
         {
             // Minecraft.startAttack: an item's attack_range must hold the hit.
             if self.held_range_allows(distance) {
+                // Hit Select: hold the click while the target's hurt window is
+                // open, so the swing is not wasted on an invulnerable target.
+                if self.mod_menu.combat.clicks_held() {
+                    return false;
+                }
+                // Captured before the hit clears a sprint (see
+                // `remote_attack_mob`), so W-tap knows this was a sprint hit.
+                let sprint_hit = self.player.as_ref().is_some_and(|p| p.sprinting);
+                let is_player = self.mobs[i].kind.id == "minecraft:player";
                 self.send(S::Attack(play::Attack {
                     id: self.mobs[i].id as i32,
                 }));
                 self.remote_player_attack(i);
                 self.reset_attack_strength();
+                // The Corz combat bookkeeping: W-tap and Hit Select windows.
+                self.mod_menu
+                    .combat
+                    .note_attack(&self.mod_menu.registry, is_player, sprint_hit);
             }
         } else if !self.entity_targeted()
             && let Some(hit) = self.pick()
@@ -9409,6 +9430,11 @@ impl Game<'_> {
             return;
         }
         let id = self.mobs[mob].id as i32;
+        // Captured before the hit clears a sprint: `remote_player_attack` (for a
+        // player target) runs `stopSprintAfterExtraKnockback`, so reading the
+        // flag afterwards would always be false and W-tap would never fire.
+        let sprint_hit = self.player.as_ref().is_some_and(|p| p.sprinting);
+        let is_player = self.mobs[mob].kind.id == "minecraft:player";
         self.send(S::Attack(play::Attack { id }));
         self.remote_player_attack(mob);
         self.reset_attack_strength();
@@ -9417,8 +9443,6 @@ impl Game<'_> {
             self.send(S::Punch(Empty));
         }
         // The Corz combat bookkeeping: W-tap and Hit Select open their windows.
-        let is_player = self.mobs[mob].kind.id == "minecraft:player";
-        let sprint_hit = self.player.as_ref().is_some_and(|p| p.sprinting);
         self.mod_menu
             .combat
             .note_attack(&self.mod_menu.registry, is_player, sprint_hit);

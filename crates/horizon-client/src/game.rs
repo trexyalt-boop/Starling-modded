@@ -8530,6 +8530,9 @@ impl Game<'_> {
                     });
             let food_ok =
                 !require_food || self.player.as_ref().is_some_and(|p| p.health.food.food > 6);
+            // Sprint stays off during the W-tap release so the two modules do
+            // not fight over the same flag.
+            let wtap = self.mod_menu.combat.in_wtap();
             if food_ok {
                 if let Some(p) = self.player.as_mut() {
                     let wants = if mode == 0 {
@@ -8537,8 +8540,8 @@ impl Game<'_> {
                     } else {
                         p.applied_input[1] > 0.0
                     };
-                    if wants && !p.shift_key_down && !p.mobility_restricted {
-                        p.sprinting = true;
+                    if wants && !wtap && !p.shift_key_down && !p.mobility_restricted {
+                        let _ = p.set_sprinting(true);
                     }
                 }
             }
@@ -8793,6 +8796,9 @@ impl Game<'_> {
                     if is_weapon
                         && can_cooldown
                         && can_crit
+                        // Hit Select: do not swing while the target's hurt
+                        // window is open, so the click is not wasted.
+                        && !self.mod_menu.combat.clicks_held()
                         && self.before_block(distance)
                         && self.held_range_allows(distance)
                     {

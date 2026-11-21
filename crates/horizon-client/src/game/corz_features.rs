@@ -170,41 +170,62 @@ impl Game<'_> {
     // ------------------------------------------------------- movement
 
     fn tick_movement(&mut self) {
-        let reg = &self.mod_menu.registry;
+        // The registry rows are read up front so the combat state (W-tap,
+        // Keep Sprint) can be borrowed mutably below without a live `registry`
+        // borrow.
+        let w_tap = self.mod_menu.registry.is_enabled("w_tap");
+        let keep_sprint = self.mod_menu.registry.is_enabled("keep_sprint");
+        let keep_sprint_only_hits = self
+            .mod_menu
+            .registry
+            .get_feature("keep_sprint")
+            .is_some_and(|f| f.get_bool_setting("only_hits"));
+        let auto_walk = self.mod_menu.registry.is_enabled("auto_walk");
+        let step = match self.mod_menu.registry.get_feature("step_helper") {
+            Some(f) if f.enabled => Some(f.get_float_setting("height").clamp(0.5, 1.5)),
+            _ => None,
+        };
 
-        // W-tap: while the window is open, sprint is released.
-        if reg.is_enabled("w_tap") && self.mod_menu.combat.in_wtap() {
-            if let Some(p) = self.player.as_mut() {
-                p.sprinting = false;
+        // W-tap: while the window is open, sprint is released, flag and speed
+        // modifier together so the server is told too (`set_sprinting` sends
+        // STOP_SPRINTING). Once the window closes, sprint is re-engaged so a
+        // sprint hit keeps the player running instead of walking.
+        if w_tap {
+            if self.mod_menu.combat.in_wtap() {
+                if let Some(p) = self.player.as_mut() {
+                    let _ = p.set_sprinting(false);
+                }
+            } else if self.mod_menu.combat.wtap_reengage
+                && let Some(p) = self.player.as_mut()
+                && p.applied_input[1] > 0.0
+                && !p.shift_key_down
+                && !p.mobility_restricted
+            {
+                self.mod_menu.combat.wtap_reengage = false;
+                let _ = p.set_sprinting(true);
             }
         }
 
         // Keep Sprint: re-enable sprint after a hit. "Only Hits" narrows it to
-        // a short window after an attack instead of every tick.
-        if reg.is_enabled("keep_sprint") {
-            let only_hits = reg
-                .get_feature("keep_sprint")
-                .is_some_and(|f| f.get_bool_setting("only_hits"));
+        // a short window after an attack instead of every tick. Sprint is off
+        // during the W-tap release, so this must not fight it.
+        if keep_sprint && !self.mod_menu.combat.in_wtap() {
             let recent_hit = self
                 .mod_menu
                 .combat
                 .last_attack_at
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(700));
-            if !only_hits || recent_hit {
-                if let Some(p) = self.player.as_mut() {
-                    if p.applied_input[1] > 0.0
-                        && !p.shift_key_down
-                        && !p.mobility_restricted
-                        && !self.mod_menu.combat.in_wtap()
-                    {
-                        p.sprinting = true;
-                    }
-                }
+            if (!keep_sprint_only_hits || recent_hit)
+                && let Some(p) = self.player.as_mut()
+                && p.applied_input[1] > 0.0
+                && !p.shift_key_down
+                && !p.mobility_restricted
+            {
+                let _ = p.set_sprinting(true);
             }
         }
 
         // Auto Walk: hold the forward key while enabled.
-        let auto_walk = reg.is_enabled("auto_walk");
         if auto_walk {
             self.keys.insert(winit::keyboard::KeyCode::KeyW);
         } else {
@@ -214,10 +235,7 @@ impl Game<'_> {
         // Step Assist: raise the step height with a transient attribute
         // modifier (`EdgeBackoffWorld.max_up_step` reads it). The player's
         // base is 0.6, so the modifier is the difference, on or off.
-        let (step_on, step_height) = match reg.get_feature("step_helper") {
-            Some(f) if f.enabled => (true, f.get_float_setting("height").clamp(0.5, 1.5)),
-            _ => (false, 0.6),
-        };
+        let (step_on, step_height) = (step.is_some(), step.unwrap_or(0.6));
         if let Some(p) = self.player.as_mut() {
             let _ = p.set_modifier(
                 "minecraft:step_height",
@@ -431,6 +449,11 @@ impl Game<'_> {
                 return;
             }
         }
+        // Hit Select: hold the click while the hurt window is open, then click
+        // the moment the target can take damage again.
+        if self.mod_menu.combat.clicks_held() {
+            return;
+        }
         if self
             .mod_menu
             .combat
@@ -446,16 +469,21 @@ impl Game<'_> {
         if !self.mod_menu.registry.is_enabled("auto_jump_reset") {
             self.mod_menu.combat.last_health =
                 self.player.as_ref().map_or(20.0, |p| p.health.health());
+            self.mod_menu.combat.jump_reset = false;
             return;
         }
-        let Some(p) = self.player.as_ref() else {
-            return;
+        let (health, ground, restricted) = match self.player.as_ref() {
+            Some(p) => (p.health.health(), p.ground.on_ground, p.mobility_restricted),
+            None => return,
         };
-        let health = p.health.health();
         let combat = &mut self.mod_menu.combat;
         let dropped = combat.last_health - health;
         combat.last_health = health;
-        if dropped > 0.3 && p.ground.on_ground && !p.mobility_restricted {
+        // A hit this player took (the hurt packet) or a health drop seen this
+        // tick, while on the ground: jump for the tick the knockback is
+        // applied, which trades the knockback for the sprint-jump boost.
+        let hit = std::mem::take(&mut combat.jump_reset) || dropped > 0.3;
+        if hit && ground && !restricted {
             let chance = self
                 .mod_menu
                 .registry
@@ -464,8 +492,12 @@ impl Game<'_> {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
-            if ((nanos % 100) as i32) < chance.clamp(0, 100) {
-                self.pad.touch_tap(horizon_client::gamepad::Button::South);
+            if ((nanos % 100) as i32) < chance.clamp(0, 100)
+                && let Some(p) = self.player.as_mut()
+            {
+                // The native ground jump: `LocalPlayer.aiStep` presses jump for
+                // this one tick, exactly as a person's space press would.
+                p.auto_jump_time = 1;
             }
         }
     }

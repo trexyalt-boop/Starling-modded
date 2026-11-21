@@ -31,10 +31,14 @@ pub struct CombatSystem {
     pub auto_crit_jump_at: Option<Instant>,
     /// W-tap: sprint is released until this instant.
     pub wtap_until: Option<Instant>,
+    /// W-tap: sprint is re-engaged once the release window closes.
+    pub wtap_reengage: bool,
     /// Hit select: attacks are held until this instant.
     pub hit_select_until: Option<Instant>,
     /// Last health seen, for Auto Jump Reset.
     pub last_health: f32,
+    /// A hit landed on this player and the ground jump has not been spent yet.
+    pub jump_reset: bool,
     pub pot_at: Instant,
     pub xp_at: Instant,
     pub pearl_at: Instant,
@@ -75,8 +79,10 @@ impl Default for CombatSystem {
             attack_cooldown_scale: 1.0,
             auto_crit_jump_at: None,
             wtap_until: None,
+            wtap_reengage: false,
             hit_select_until: None,
             last_health: 20.0,
+            jump_reset: false,
             pot_at: now,
             xp_at: now,
             pearl_at: now,
@@ -324,8 +330,14 @@ impl CombatSystem {
             if !f.get_bool_setting("only_sprint_hits") || sprint_hit {
                 let ticks = f.get_int_setting("hold_ticks").clamp(1, 6) as u64;
                 self.wtap_until = Some(now + Duration::from_millis(ticks * 50));
+                self.wtap_reengage = true;
             }
         }
+    }
+
+    /// A hit this player took: Auto Jump Reset jumps for the knockback's tick.
+    pub fn note_player_hurt(&mut self) {
+        self.jump_reset = true;
     }
 
     pub fn in_wtap(&self) -> bool {
