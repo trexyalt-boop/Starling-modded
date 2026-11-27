@@ -543,6 +543,12 @@ impl KeyBinds {
         }
         vec![Ok(key)]
     }
+    /// Whether any mapping (other than a debug key) is bound to `key`. A key
+    /// no mapping uses still translates to itself, so this is what tells a
+    /// free key from one the player's controls already own.
+    pub fn is_bound(&self, key: KeyCode) -> bool {
+        key_name(key).is_some_and(|name| self.translated_mappings(name).next().is_some())
+    }
     /// `Minecraft.handleKeybinds`: key.pickItem and key.spectatorHotbar share the middle button by
     /// default and are separate mappings, so a press of what `input` is bound to acts only as the
     /// one this player can use: the spectator hotbar for a spectator, pick block otherwise. (Pick
