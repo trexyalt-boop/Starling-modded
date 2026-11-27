@@ -101,7 +101,9 @@ impl Game<'_> {
                     || (self.screen == Screen::Win && self.win_screen_pauses())))
             || self.screen_blur_requested.get();
         let radius = self.settings.menu_blur as f32;
-        let mut radius = (blurred && radius >= 1.0).then_some(radius);
+        // The Corz menu's frosted blur shows while the window is open and the
+        // GUI's blur setting is on.
+        let mut radius = ((blurred || self.mod_menu.gui_blur()) && radius >= 1.0).then_some(radius);
         self.native_menu_background(&mut radius);
         radius.filter(|r| r.is_finite() && (1.0..=64.0).contains(r))
     }

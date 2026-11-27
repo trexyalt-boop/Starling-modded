@@ -167,6 +167,19 @@ impl Game<'_> {
         pressed: bool,
         repeat: bool,
     ) -> Result<()> {
+        // Mod menu shortcuts act in gameplay only, and never take a key the
+        // player's own controls already use: vanilla wins that key.
+        if pressed
+            && !repeat
+            && self.screen == Screen::Playing
+            && self.title.is_none()
+            && !self.dialog_open()
+        {
+            let vanilla_bound = self.settings.keys.is_bound(key);
+            if self.mod_menu.handle_shortcut(key, vanilla_bound) {
+                return Ok(());
+            }
+        }
         for mapped in self.settings.keys.translate_all(key) {
             match mapped {
                 Ok(k) => {
