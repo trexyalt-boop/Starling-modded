@@ -5849,7 +5849,7 @@ impl Game<'_> {
 
         // Trigger Bot: attack when the crosshair is on an entity.
         if self.mod_menu.registry.is_enabled("trigger_bot") {
-            if let Some((index, distance)) = self.mob_hit() {
+            if let Some((index, distance, _)) = self.mob_hit() {
                 if index < self.mobs.len()
                     && self.mobs[index].health > 0.0
                     && !self.mobs[index].removed

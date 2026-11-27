@@ -436,7 +436,7 @@ impl Game<'_> {
         if !self.mod_menu.registry.is_enabled("quick_friend") {
             return;
         }
-        let Some((index, _)) = self.mob_hit() else {
+        let Some((index, _, _)) = self.mob_hit() else {
             return;
         };
         let Some(mob) = self.mobs.get(index) else {
