@@ -128,6 +128,11 @@ impl Game<'_> {
         } else if let Some((i, distance, _)) = self.mob_hit()
             && self.before_block(distance)
         {
+            // Corz Criticals: a click that cannot crit yet is queued, the
+            // sprint release (and Packet jump) runs, and it lands on the fall.
+            if self.crit_queue_manual(i) {
+                return true;
+            }
             self.remote_attack_entity(self.mobs[i].id as i32, distance);
         } else if !self.entity_targeted()
             && let Some(hit) = self.pick()

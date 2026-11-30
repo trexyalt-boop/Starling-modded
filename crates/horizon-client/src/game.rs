@@ -5592,39 +5592,75 @@ impl Game<'_> {
                 .registry
                 .get_feature("crit_assist")
                 .map_or(1, |f| f.get_enum_setting("mode"));
-            if !self.mod_menu.combat.is_falling {
-                if mode == 0 {
-                    // Legit: wait for the player's own fall.
-                    return;
-                }
-                // Packet: demand a jump from the movement system when on the
-                // ground with a charged, usable weapon, and hold for the
-                // fall. `auto_crit_jump_at` keeps the bots from attacking in
-                // the meantime (`crit_waiting`).
-                let scale = self.mod_attack_strength_scale();
-                let player = self.player.as_ref();
-                let on_ground = player.is_some_and(|p| p.ground.on_ground);
-                let blocked = player.is_some_and(|p| {
-                    self.potions.effects.get("blindness").is_some()
-                        || self.riding.is_some()
-                        || p.fluids.was_touching_water
-                        || p.sprinting
-                });
-                let jumping = self.mod_menu.combat.auto_crit_jump_at.is_some();
-                if on_ground && !blocked && scale > 0.9 && !jumping {
-                    if let Some(p) = self.player.as_mut() {
-                        // LocalPlayer.aiStep turns this into this tick's jump,
-                        // which the movement then sends to the server too.
+            // A crit needs the server to have been sent a fall (onGround off,
+            // fallDistance above 0) *and* no sprint on the move before the
+            // attack. The attack packet goes out before this tick's movement,
+            // so the sequence releases sprint one tick, jumps, and only hits
+            // once the client itself is falling.
+            if self.mod_menu.combat.crit_started.is_some() {
+                if self.mod_menu.combat.is_falling {
+                    // The fall arrived with sprint still released: hit now.
+                    self.mod_menu.combat.crit_started = None;
+                } else {
+                    // Keep the jump alive if the ground was regained.
+                    let scale = self.mod_attack_strength_scale();
+                    let can_jump = self.mod_menu.combat.is_on_ground
+                        && mode == 1
+                        && scale > 0.9
+                        && !self.crit_blocked();
+                    if can_jump && let Some(p) = self.player.as_mut() {
                         p.auto_jump_time = 1;
                     }
-                    self.mod_menu.combat.auto_crit_jump_at = Some(Instant::now());
+                    return;
                 }
-                return;
+            } else {
+                let ready = self.mod_menu.combat.is_falling;
+                let warming = self.mod_menu.combat.falling_raw;
+                if !ready {
+                    if mode == 0 {
+                        // Legit: wait for the player's own fall, but release
+                        // the sprint so that fall can land as a crit.
+                        if !warming {
+                            return;
+                        }
+                    } else if !warming {
+                        // Packet, on the ground (or rising): jump for the
+                        // player so the attack has a fall to land in.
+                        if self.crit_blocked() {
+                            return;
+                        }
+                        let scale = self.mod_attack_strength_scale();
+                        if scale <= 0.9 {
+                            // Still charging: a jump now would waste it.
+                            return;
+                        }
+                        if self.mod_menu.combat.is_on_ground
+                            && let Some(p) = self.player.as_mut()
+                        {
+                            // LocalPlayer.aiStep turns this into this tick's
+                            // jump, sent to the server too.
+                            p.auto_jump_time = 1;
+                        }
+                    }
+                    self.mod_menu.combat.crit_started = Some(Instant::now());
+                    // Release sprint now; the suppressed sprint tick sends it
+                    // before the next attack.
+                    if let Some(p) = self.player.as_mut() {
+                        let _ = p.set_sprinting(false);
+                    }
+                    return;
+                }
             }
         }
-        // The crit this jump was waiting for landed (or the fallback fired):
+        // The crit this sequence waited for landed (or the fallback fired):
         // the next one may start.
-        self.mod_menu.combat.auto_crit_jump_at = None;
+        self.mod_menu.combat.crit_started = None;
+        // Hit Select: a hit inside the target's hurt window is wasted, so
+        // wait until the window is about to open.
+        if self.mod_menu.registry.is_enabled("hit_select") && self.hit_select_holds(index) {
+            self.mod_menu.combat.crit_started = None;
+            return;
+        }
         if self.remote.is_some() {
             self.remote_attack_mob(index, silent);
         } else {
@@ -5636,6 +5672,74 @@ impl Game<'_> {
         // The attack happened: W-tap and Hit Select time their releases from
         // it.
         self.mod_menu.combat.note_attack(&self.mod_menu.registry);
+    }
+
+    /// Queues a manual click for a crit when Criticals is on and the hit can
+    /// still land as one. `true` means the click was consumed (the hit fires
+    /// later, from `tick_mod_menu`, once the fall arrives).
+    pub(super) fn crit_queue_manual(&mut self, index: usize) -> bool {
+        if !self.mod_menu.registry.is_enabled("crit_assist") {
+            return false;
+        }
+        if self.mod_menu.combat.is_crit_ready {
+            // This click crits on its own; drop any older queued click.
+            self.mod_menu.combat.crit_pending = None;
+            return false;
+        }
+        // A crit is impossible (blind, riding, in water): play the click.
+        if self.crit_blocked() {
+            return false;
+        }
+        // A click already waits for its fall: take this one with it.
+        if self.mod_menu.combat.crit_pending.is_some() {
+            return true;
+        }
+        let mode = self
+            .mod_menu
+            .registry
+            .get_feature("crit_assist")
+            .map_or(1, |f| f.get_enum_setting("mode"));
+        // Legit only helps a fall that is already happening; a click on the
+        // ground is played normally.
+        if mode == 0 && !self.mod_menu.combat.falling_raw {
+            return false;
+        }
+        self.mod_menu.combat.crit_pending = Some((index, false));
+        self.mod_menu.combat.crit_pending_at = Instant::now();
+        self.mod_attack_mob(index, false);
+        true
+    }
+
+    /// Whether a crit is impossible right now: blind, riding, in water.
+    fn crit_blocked(&self) -> bool {
+        self.potions.effects.get("blindness").is_some()
+            || self.riding.is_some()
+            || self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.fluids.was_touching_water || p.on_climbable)
+    }
+
+    /// Hit Select: `mob` is still inside its damage cooldown (20 ticks after a
+    /// hit; a new hit only counts above 10), so a click now would be wasted.
+    /// `delay` broadens the wait by that many ticks' worth of milliseconds.
+    fn hit_select_holds(&self, index: usize) -> bool {
+        let Some(feat) = self
+            .mod_menu
+            .registry
+            .get_feature("hit_select")
+            .filter(|f| f.enabled)
+        else {
+            return false;
+        };
+        let Some(mob) = self.mobs.get(index) else {
+            return false;
+        };
+        if feat.get_bool_setting("only_players") && !mob.kind.id.ends_with("player") {
+            return false;
+        }
+        let extra = (feat.get_int_setting("delay").max(0) / 50).min(8);
+        mob.invulnerable > 10 + extra
     }
 
     /// The weapon charge (0.0 to 1.0), local or remote.
@@ -5654,14 +5758,8 @@ impl Game<'_> {
         // The Corz gameplay modules (zoom, storage, trails, auto pot/xp, key
         // pearl, auto clicker, movement helpers, weather...).
         self.tick_corz_features();
-        // Fullbright: the renderer's lightmap override, for caves and night.
-        let fullbright = self.mod_menu.registry.is_enabled("fullbright");
-        if let Some(r) = self.renderer.as_mut() {
-            let target = fullbright || self.settings.extras.fullbright;
-            if r.fullbright != target {
-                r.fullbright = target;
-            }
-        }
+        // Fullbright is the renderer's lightmap flag, kept by `hold_fullbright`
+        // each tick (it also honours the Corz module).
 
         // Fast Place: shorten the block-placement delay.
         if self.mod_menu.registry.is_enabled("fast_place") {
@@ -5682,8 +5780,11 @@ impl Game<'_> {
             }
         }
 
-        // Auto Sprint: sprint while moving forward.
-        if self.mod_menu.registry.is_enabled("auto_sprint") {
+        // Auto Sprint: sprint while moving forward, unless a W-tap or crit
+        // sequence is holding sprint off this tick.
+        if self.mod_menu.registry.is_enabled("auto_sprint")
+            && !self.mod_menu.combat.sprint_suppressed()
+        {
             if let Some(p) = self.player.as_mut() {
                 if p.applied_input[1] > 0.0 && !p.shift_key_down && !p.mobility_restricted {
                     p.sprinting = true;
@@ -5696,21 +5797,27 @@ impl Game<'_> {
         self.mod_menu.combat.attack_cooldown_scale = scale;
 
         let mut is_falling = false;
+        let mut falling_raw = false;
+        let mut is_sprinting = false;
         let mut on_ground = true;
         let mut is_crit_ready = false;
 
         if let Some(p) = self.player.as_ref() {
             on_ground = p.ground.on_ground;
-            is_falling = !p.ground.on_ground
+            is_sprinting = p.sprinting;
+            falling_raw = !p.ground.on_ground
                 && p.fall_distance > 0.0
                 && !p.fluids.was_touching_water
-                && !p.sprinting;
+                && !p.on_climbable;
+            is_falling = falling_raw && !p.sprinting;
             let restricted =
                 self.potions.effects.get("blindness").is_some() || self.riding.is_some();
             is_crit_ready = scale > 0.9 && is_falling && !restricted;
         }
 
         self.mod_menu.combat.is_falling = is_falling;
+        self.mod_menu.combat.falling_raw = falling_raw;
+        self.mod_menu.combat.is_sprinting = is_sprinting;
         self.mod_menu.combat.is_on_ground = on_ground;
 
         let crit_assist_enabled = self.mod_menu.registry.is_enabled("crit_assist");
@@ -5726,27 +5833,22 @@ impl Game<'_> {
                     .map_or(1, |f| f.get_enum_setting("mode"))
             })
             .unwrap_or(0);
-        let crit_auto_jump = crit_assist_enabled && crit_mode == 1;
         let crit_only_global = crit_assist_enabled && crit_mode == 0;
 
-        // A jump that never unblocked (a low ceiling, a server that ignores
-        // it) must not stop attacks for good.
-        let grace = Duration::from_millis(300);
-        if crit_auto_jump
-            && self
-                .mod_menu
-                .combat
-                .auto_crit_jump_at
-                .is_some_and(|at| Instant::now().duration_since(at) >= grace)
+        // A crit sequence that never found a fall (a low ceiling, a server
+        // that drops the jump) must not hold sprint and the bots forever.
+        if self
+            .mod_menu
+            .combat
+            .crit_started
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1200))
         {
-            self.mod_menu.combat.auto_crit_jump_at = None;
+            self.mod_menu.combat.crit_started = None;
         }
 
-        // While the crit jump is in flight, an attack on the ground would
-        // reset the charge and lose the crit: wait for the fall, or for the
-        // grace above to fall back to normal attacks.
-        let crit_waiting =
-            crit_auto_jump && self.mod_menu.combat.auto_crit_jump_at.is_some() && !is_crit_ready;
+        // While the crit sequence runs, a hit on the ground would lose the
+        // crit: wait for the fall, or for the fallback above.
+        let crit_waiting = self.mod_menu.combat.crit_started.is_some() && !is_crit_ready;
 
         // Drop a stale Target HUD target.
         if let Some(curr) = &self.mod_menu.combat.current_target {
@@ -5755,6 +5857,22 @@ impl Game<'_> {
                 || self.mobs[curr.index].removed
             {
                 self.mod_menu.combat.current_target = None;
+            }
+        }
+
+        // A manual click queued for its crit: drive the sequence and fire when
+        // the fall arrives. A target that never lets the crit land is dropped.
+        if let Some((index, silent)) = self.mod_menu.combat.crit_pending {
+            let live = index < self.mobs.len()
+                && !self.mobs[index].removed
+                && self.mobs[index].health > 0.0;
+            if !live || self.mod_menu.combat.crit_pending_at.elapsed() >= Duration::from_secs(2) {
+                self.mod_menu.combat.crit_pending = None;
+            } else if self.mod_menu.combat.is_crit_ready {
+                self.mod_menu.combat.crit_pending = None;
+                self.mod_attack_mob(index, silent);
+            } else {
+                self.mod_attack_mob(index, silent);
             }
         }
 
@@ -5811,7 +5929,13 @@ impl Game<'_> {
                     let silent = feat.map_or(true, |f| f.get_bool_setting("silent_swing"));
 
                     let can_cooldown = !cooldown_sync || scale >= 0.9;
-                    let can_crit = is_crit_ready || (!crit_only_global && !crit_waiting);
+                    // Packet mode calls in every tick (`mod_attack_mob` advances or
+                    // finishes the crit there); Legit also calls in mid-fall so
+                    // it can release the sprint that is blocking the crit.
+                    let can_crit = is_crit_ready
+                        || crit_waiting
+                        || !crit_only_global
+                        || self.mod_menu.combat.falling_raw;
 
                     if can_cooldown && can_crit && !self.mod_menu.combat.clicks_held() {
                         if self
@@ -5863,7 +5987,13 @@ impl Game<'_> {
                     let cooldown_sync = feat.map_or(true, |f| f.get_bool_setting("cooldown_sync"));
 
                     let can_cooldown = !cooldown_sync || scale >= 0.9;
-                    let can_crit = is_crit_ready || (!crit_only_global && !crit_waiting);
+                    // Packet mode calls in every tick (`mod_attack_mob` advances or
+                    // finishes the crit there); Legit also calls in mid-fall so
+                    // it can release the sprint that is blocking the crit.
+                    let can_crit = is_crit_ready
+                        || crit_waiting
+                        || !crit_only_global
+                        || self.mod_menu.combat.falling_raw;
 
                     if can_cooldown && can_crit && !self.mod_menu.combat.clicks_held() {
                         if self.mod_menu.combat.should_attack(&self.mod_menu.registry) {
@@ -5922,7 +6052,10 @@ impl Game<'_> {
                         });
 
                     let can_cooldown = !cooldown_sync || scale >= 0.9;
-                    let can_crit = is_crit_ready || (!crit_only && !crit_waiting);
+                    let can_crit = is_crit_ready
+                        || crit_waiting
+                        || !crit_only
+                        || self.mod_menu.combat.falling_raw;
 
                     if is_weapon
                         && can_cooldown

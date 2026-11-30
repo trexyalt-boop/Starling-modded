@@ -192,6 +192,7 @@ impl Game<'_> {
                     let _ = p.set_sprinting(false);
                 }
             } else if self.mod_menu.combat.wtap_reengage
+                && !self.mod_menu.combat.crit_active()
                 && let Some(p) = self.player.as_mut()
                 && p.applied_input[1] > 0.0
                 && !p.shift_key_down
@@ -205,7 +206,7 @@ impl Game<'_> {
         // Keep Sprint: re-enable sprint after a hit. "Only Hits" narrows it to
         // a short window after an attack instead of every tick. Sprint is off
         // during the W-tap release, so this must not fight it.
-        if keep_sprint && !self.mod_menu.combat.in_wtap() {
+        if keep_sprint && !self.mod_menu.combat.in_wtap() && !self.mod_menu.combat.crit_active() {
             let recent_hit = self
                 .mod_menu
                 .combat
@@ -365,7 +366,13 @@ impl Game<'_> {
             .combat
             .should_auto_click(&self.mod_menu.registry)
         {
-            self.attack();
+            // A server's world takes the click it would take from a finger
+            // (crits queue inside it); a local world hits directly.
+            if self.remote.is_some() {
+                self.remote_start_attack();
+            } else {
+                self.attack();
+            }
         }
     }
 
@@ -377,14 +384,16 @@ impl Game<'_> {
                 self.player.as_ref().map_or(20.0, |p| p.health.health());
             return;
         }
-        let Some(p) = self.player.as_ref() else {
+        let Some(p) = self.player.as_mut() else {
             return;
         };
         let health = p.health.health();
+        let on_ground = p.ground.on_ground;
+        let restricted = p.mobility_restricted;
         let combat = &mut self.mod_menu.combat;
         let dropped = combat.last_health - health;
         combat.last_health = health;
-        if dropped > 0.3 && p.ground.on_ground && !p.mobility_restricted {
+        if dropped > 0.3 && on_ground && !restricted {
             let chance = self
                 .mod_menu
                 .registry
@@ -394,7 +403,9 @@ impl Game<'_> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
             if ((nanos % 100) as i32) < chance.clamp(0, 100) {
-                self.pad.touch_tap(horizon_client::gamepad::Button::South);
+                // Jump for this tick through the movement system, the same
+                // path the crits use, so the server sees the jump too.
+                p.auto_jump_time = 1;
             }
         }
     }

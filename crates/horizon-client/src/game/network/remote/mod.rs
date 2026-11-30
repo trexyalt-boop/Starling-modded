@@ -7236,6 +7236,10 @@ impl Game<'_> {
             .is_some_and(|r| r.level_load.is_active());
         let playing = self.screen == Screen::Playing && !loading && !self.dialog_open();
         let held = |action| playing && self.keys.held(action);
+        // Corz: a W-tap release or a crit sequence holds sprint off this tick,
+        // on the input packet too, so the server's player does not sprint
+        // through the hit it is asked to crit.
+        let suppress_sprint = self.mod_menu.combat.sprint_suppressed();
         let mut keys = Keys {
             forward: held(Action::Forward),
             backward: held(Action::Back),
@@ -7243,8 +7247,8 @@ impl Game<'_> {
             right: held(Action::Right),
             jump: held(Action::Jump),
             shift: held(Action::Sneak),
-            sprint: held(Action::Sprint),
-            sprint_suppressed: false,
+            sprint: held(Action::Sprint) && !suppress_sprint,
+            sprint_suppressed: suppress_sprint,
             analog: None,
         }
         .with_stick(stick.filter(|_| playing));

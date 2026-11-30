@@ -24,11 +24,20 @@ pub struct CombatSystem {
     pub auto_clicker_last: Instant,
     pub current_target: Option<TargetCandidate>,
     pub is_falling: bool,
+    /// Falling, off the ground and not in water, ignoring the sprint rule:
+    /// what Legit mode watches to know a crit is one sprint release away.
+    pub falling_raw: bool,
+    pub is_sprinting: bool,
     pub is_on_ground: bool,
     pub attack_cooldown_scale: f32,
-    /// When the auto-critical jump was tapped. Attacks wait for the fall
-    /// while it is recent, so the weapon charge survives the jump.
-    pub auto_crit_jump_at: Option<Instant>,
+    /// When the crit sequence started (sprint released, and in Packet mode a
+    /// jump demanded). Attacks wait for the fall while it runs, and sprint
+    /// stays released so the server sees a crit.
+    pub crit_started: Option<Instant>,
+    /// A manual click waiting for its crit: the mob index and whether it is
+    /// silent, plus when it was queued (a target that never lands is dropped).
+    pub crit_pending: Option<(usize, bool)>,
+    pub crit_pending_at: Instant,
     /// W-tap: sprint is released until this instant.
     pub wtap_until: Option<Instant>,
     /// W-tap: sprint should be re-engaged once the release window closes.
@@ -73,9 +82,13 @@ impl Default for CombatSystem {
             auto_clicker_last: now,
             current_target: None,
             is_falling: false,
+            falling_raw: false,
+            is_sprinting: false,
             is_on_ground: true,
             attack_cooldown_scale: 1.0,
-            auto_crit_jump_at: None,
+            crit_started: None,
+            crit_pending: None,
+            crit_pending_at: now,
             wtap_until: None,
             wtap_reengage: false,
             hit_select_until: None,
@@ -315,14 +328,30 @@ impl CombatSystem {
             self.hit_select_until = Some(now + Duration::from_millis(ms));
         }
         if let Some(f) = registry.get_feature("w_tap").filter(|f| f.enabled) {
-            let ticks = f.get_int_setting("hold_ticks").clamp(1, 6) as u64;
-            self.wtap_until = Some(now + Duration::from_millis(ticks * 50));
-            self.wtap_reengage = true;
+            let only_sprint_hits = f.get_bool_setting("only_sprint_hits");
+            if !only_sprint_hits || self.is_sprinting {
+                let ticks = f.get_int_setting("hold_ticks").clamp(1, 6) as u64;
+                self.wtap_until = Some(now + Duration::from_millis(ticks * 50));
+                self.wtap_reengage = true;
+            }
         }
     }
 
     pub fn in_wtap(&self) -> bool {
         self.wtap_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// A crit sequence is running: sprint must stay released (the server
+    /// decides the crit from the last movement it was sent) until the hit.
+    pub fn crit_active(&self) -> bool {
+        self.crit_started.is_some()
+    }
+
+    /// Movement should not sprint this tick: a W-tap release or a crit
+    /// sequence is holding it off. Read by the local player's sprint tick so
+    /// the release reaches the server instead of being undone by the keys.
+    pub fn sprint_suppressed(&self) -> bool {
+        self.in_wtap() || self.crit_active()
     }
 
     /// Records a trail point at most every 60 ms.
