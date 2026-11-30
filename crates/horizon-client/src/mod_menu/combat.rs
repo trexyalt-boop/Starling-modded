@@ -29,6 +29,9 @@ pub struct CombatSystem {
     pub falling_raw: bool,
     pub is_sprinting: bool,
     pub is_on_ground: bool,
+    /// The next attack would land as a crit right now (falling, off ground,
+    /// no sprint, charged), as `tick_mod_menu` saw it this tick.
+    pub is_crit_ready: bool,
     pub attack_cooldown_scale: f32,
     /// When the crit sequence started (sprint released, and in Packet mode a
     /// jump demanded). Attacks wait for the fall while it runs, and sprint
@@ -85,6 +88,7 @@ impl Default for CombatSystem {
             falling_raw: false,
             is_sprinting: false,
             is_on_ground: true,
+            is_crit_ready: false,
             attack_cooldown_scale: 1.0,
             crit_started: None,
             crit_pending: None,

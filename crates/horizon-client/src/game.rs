@@ -5786,8 +5786,14 @@ impl Game<'_> {
             && !self.mod_menu.combat.sprint_suppressed()
         {
             if let Some(p) = self.player.as_mut() {
-                if p.applied_input[1] > 0.0 && !p.shift_key_down && !p.mobility_restricted {
-                    p.sprinting = true;
+                if p.applied_input[1] > 0.0
+                    && !p.shift_key_down
+                    && !p.mobility_restricted
+                    && !p.sprinting
+                {
+                    // Through the setter so the speed modifier and the
+                    // server's START_SPRINTING both happen.
+                    let _ = p.set_sprinting(true);
                 }
             }
         }
@@ -5819,6 +5825,7 @@ impl Game<'_> {
         self.mod_menu.combat.falling_raw = falling_raw;
         self.mod_menu.combat.is_sprinting = is_sprinting;
         self.mod_menu.combat.is_on_ground = on_ground;
+        self.mod_menu.combat.is_crit_ready = is_crit_ready;
 
         let crit_assist_enabled = self.mod_menu.registry.is_enabled("crit_assist");
         // Mode: 0 = Legit (attack only while falling), 1 = Packet (jump for
