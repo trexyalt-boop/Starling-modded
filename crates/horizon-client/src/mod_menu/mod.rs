@@ -112,6 +112,43 @@ impl ModMenu {
             .map_or(0.6, |f| f.get_float_setting("volume"))
     }
 
+    /// The next UI sound the menu queued, as a sound event name and its
+    /// volume and pitch. Respects the client-sounds toggles and volume.
+    pub fn take_ui_sound(&mut self) -> Option<(&'static str, f32, f32)> {
+        let kind = self.ui_state.take_sound()?;
+        if !self.sounds_enabled() {
+            return None;
+        }
+        let volume = self.sound_volume().clamp(0.0, 1.0);
+        if volume <= 0.0 {
+            return None;
+        }
+        let feat = self.registry.get_feature("client_sounds");
+        let on = |key: &str| feat.is_none_or(|f| f.get_bool_setting(key));
+        let (name, pitch) = match kind {
+            SoundKind::Hover => {
+                if !on("hover") {
+                    return None;
+                }
+                ("minecraft:ui.button.click", 1.4)
+            }
+            SoundKind::Click => ("minecraft:ui.button.click", 1.0),
+            SoundKind::ToggleOn => {
+                if !on("toggle") {
+                    return None;
+                }
+                ("minecraft:ui.button.click", 1.15)
+            }
+            SoundKind::ToggleOff => {
+                if !on("toggle") {
+                    return None;
+                }
+                ("minecraft:ui.button.click", 0.85)
+            }
+        };
+        Some((name, volume, pitch))
+    }
+
     pub fn toast_anchor(&self) -> usize {
         self.registry
             .get_feature("gui_settings")
@@ -150,7 +187,8 @@ impl ModMenu {
     // ---------------------------------------------------------------- tick
 
     /// Advances animations and notifications, and mirrors the accent into the
-    /// palette. Called once per game tick.
+    /// palette. Called once per frame, so the menu keeps animating on the
+    /// paused screens the game tick skips.
     pub fn tick(&mut self, dt: f32) {
         // The GUI settings own the accent; pick up a change made in the menu
         // or a preset tap.

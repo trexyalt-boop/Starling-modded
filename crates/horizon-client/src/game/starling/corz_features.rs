@@ -35,6 +35,9 @@ impl Game<'_> {
         self.tick_auto_pot_xp();
         self.tick_auto_clicker();
         self.tick_auto_jump_reset();
+        self.tick_auto_mace();
+        self.tick_trident_assist();
+        self.tick_inventory_cleaner();
         self.tick_pearl_restore();
         self.tick_weather();
     }
@@ -165,34 +168,78 @@ impl Game<'_> {
     // ------------------------------------------------------- movement
 
     fn tick_movement(&mut self) {
-        let reg = &self.mod_menu.registry;
+        // Registry rows are read up front so the combat state can be borrowed
+        // mutably below without a live `registry` borrow.
+        let w_tap = self.mod_menu.registry.is_enabled("w_tap");
+        let keep_sprint = self.mod_menu.registry.is_enabled("keep_sprint");
+        let keep_sprint_only_hits = self
+            .mod_menu
+            .registry
+            .get_feature("keep_sprint")
+            .is_some_and(|f| f.get_bool_setting("only_hits"));
+        let auto_walk = self.mod_menu.registry.is_enabled("auto_walk");
+        let step = match self.mod_menu.registry.get_feature("step_helper") {
+            Some(f) if f.enabled => Some(f.get_float_setting("height").clamp(0.5, 1.5)),
+            _ => None,
+        };
 
-        // W-tap: while the window is open, sprint is released.
-        if reg.is_enabled("w_tap") && self.mod_menu.combat.in_wtap() {
-            if let Some(p) = self.player.as_mut() {
-                p.sprinting = false;
+        // W-tap: while the window is open, sprint is released, flag and speed
+        // modifier together so the server is told too. Once it closes, sprint
+        // is re-engaged so a sprint hit keeps the player running.
+        if w_tap {
+            if self.mod_menu.combat.in_wtap() {
+                if let Some(p) = self.player.as_mut() {
+                    let _ = p.set_sprinting(false);
+                }
+            } else if self.mod_menu.combat.wtap_reengage
+                && let Some(p) = self.player.as_mut()
+                && p.applied_input[1] > 0.0
+                && !p.shift_key_down
+                && !p.mobility_restricted
+            {
+                self.mod_menu.combat.wtap_reengage = false;
+                let _ = p.set_sprinting(true);
             }
         }
 
-        // Keep Sprint: re-enable sprint after a hit.
-        if reg.is_enabled("keep_sprint") {
-            if let Some(p) = self.player.as_mut() {
-                if p.applied_input[1] > 0.0
-                    && !p.shift_key_down
-                    && !p.mobility_restricted
-                    && !self.mod_menu.combat.in_wtap()
-                {
-                    p.sprinting = true;
-                }
+        // Keep Sprint: re-enable sprint after a hit. "Only Hits" narrows it to
+        // a short window after an attack instead of every tick. Sprint is off
+        // during the W-tap release, so this must not fight it.
+        if keep_sprint && !self.mod_menu.combat.in_wtap() {
+            let recent_hit = self
+                .mod_menu
+                .combat
+                .last_attack_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+            if (!keep_sprint_only_hits || recent_hit)
+                && let Some(p) = self.player.as_mut()
+                && p.applied_input[1] > 0.0
+                && !p.shift_key_down
+                && !p.mobility_restricted
+            {
+                let _ = p.set_sprinting(true);
             }
         }
 
         // Auto Walk: hold the forward key while enabled.
-        let auto_walk = reg.is_enabled("auto_walk");
         if auto_walk {
             self.keys.insert(winit::keyboard::KeyCode::KeyW);
         } else {
             self.keys.remove(&winit::keyboard::KeyCode::KeyW);
+        }
+
+        // Step Assist: raise the step height with a transient attribute
+        // modifier. The player's base is 0.6, so the modifier is the
+        // difference, on or off.
+        let (step_on, step_height) = (step.is_some(), step.unwrap_or(0.6));
+        if let Some(p) = self.player.as_mut() {
+            let _ = p.set_modifier(
+                "minecraft:step_height",
+                "starling:step_helper",
+                f64::from(step_height) - 0.6,
+                "add_value",
+                step_on,
+            );
         }
     }
 
@@ -350,6 +397,172 @@ impl Game<'_> {
                 self.pad.touch_tap(horizon_client::gamepad::Button::South);
             }
         }
+    }
+
+    // --------------------------------------------------- auto mace
+
+    /// Auto Mace: when falling with a held mace, smash the target under the
+    /// crosshair once the fall is long enough. "Stun Slam" strips a raised
+    /// shield with an axe first.
+    fn tick_auto_mace(&mut self) {
+        if !self.mod_menu.registry.is_enabled("auto_mace") {
+            return;
+        }
+        let (min_fall, only_players, stun_slam) =
+            match self.mod_menu.registry.get_feature("auto_mace") {
+                Some(f) => (
+                    f.get_float_setting("min_fall").clamp(0.5, 5.0),
+                    f.get_bool_setting("only_players"),
+                    f.get_bool_setting("stun_slam"),
+                ),
+                None => (1.5, true, false),
+            };
+        let Some((index, _, _)) = self.mob_hit() else {
+            return;
+        };
+        if index >= self.mobs.len() || self.mobs[index].removed || self.mobs[index].health <= 0.0 {
+            return;
+        }
+        if only_players && self.mobs[index].kind.id != "minecraft:player" {
+            return;
+        }
+        let falling = self.player.as_ref().is_some_and(|p| {
+            !p.ground.on_ground && p.fall_distance >= f64::from(min_fall) && !p.fall_flying
+        });
+        if !falling {
+            return;
+        }
+        if stun_slam {
+            use horizon_core::use_animation::UseAnimation;
+            let blocking = self.mobs[index].using_item > 0
+                && self.mobs[index].use_animation == UseAnimation::Block;
+            if blocking {
+                // Swap to an axe to strip the raised shield first.
+                if let Some(axe) = (0..9).find(|&s| {
+                    self.inventory
+                        .get(s)
+                        .and_then(|st| st.as_ref())
+                        .is_some_and(|st| {
+                            let id = &*st.item;
+                            id.contains("axe") && !id.contains("pickaxe") && !id.contains("shield")
+                        })
+                }) {
+                    self.selected = axe;
+                    self.mod_attack_mob(index, false);
+                    return;
+                }
+            }
+        }
+        if self.held().is_some_and(|s| &*s.item == "minecraft:mace") {
+            self.mod_attack_mob(index, false);
+        }
+    }
+
+    // ------------------------------------------------- trident assist
+
+    /// Trident Assist: throws a charged trident at the target under the
+    /// crosshair, or riptides toward it in water or rain.
+    fn tick_trident_assist(&mut self) {
+        let (auto_throw, auto_riptide, charge) =
+            match self.mod_menu.registry.get_feature("trident_assist") {
+                Some(f) if f.enabled => (
+                    f.get_bool_setting("auto_throw"),
+                    f.get_bool_setting("auto_riptide"),
+                    f.get_int_setting("charge").clamp(50, 100),
+                ),
+                _ => return,
+            };
+        if !auto_throw && !auto_riptide {
+            return;
+        }
+        // Only while a trident is held and a live target sits under the
+        // crosshair (a thrown trident needs a line to fly).
+        let riptide = match self.held() {
+            Some(s) if &*s.item == "minecraft:trident" => {
+                s.enchantment_level("minecraft:riptide") > 0
+            }
+            _ => return,
+        };
+        let Some((index, _, _)) = self.mob_hit() else {
+            return;
+        };
+        if index >= self.mobs.len() || self.mobs[index].removed || self.mobs[index].health <= 0.0 {
+            return;
+        }
+        // Riptide and the throw each have a short internal cooldown, so a held
+        // click does not spam packets.
+        let now = Instant::now();
+        if now.duration_since(self.mod_menu.combat.trident_at) < Duration::from_millis(500) {
+            return;
+        }
+        if riptide {
+            if !auto_riptide {
+                return;
+            }
+            let wet = self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.fluids.was_touching_water);
+            if !wet && !self.world.weather.raining {
+                return;
+            }
+        } else {
+            if !auto_throw {
+                return;
+            }
+            // Wait for the attack charge to reach the configured percent.
+            if self.mod_menu.combat.attack_cooldown_scale * 100.0 < charge as f32 {
+                return;
+            }
+        }
+        self.mod_menu.combat.trident_at = now;
+        let _ = self.use_item();
+    }
+
+    // ------------------------------------------- inventory cleaner
+
+    /// Inventory Cleaner: throws small junk stacks out of the pack, keeping
+    /// tools, food and building blocks while their settings are on.
+    fn tick_inventory_cleaner(&mut self) {
+        if !self.mod_menu.registry.is_enabled("inventory_cleaner") {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.mod_menu.combat.cleaner_at) < Duration::from_millis(600) {
+            return;
+        }
+        self.mod_menu.combat.cleaner_at = now;
+        let (keep_tools, keep_food, keep_blocks, threshold) =
+            match self.mod_menu.registry.get_feature("inventory_cleaner") {
+                Some(f) => (
+                    f.get_bool_setting("keep_tools"),
+                    f.get_bool_setting("keep_food"),
+                    f.get_bool_setting("keep_blocks"),
+                    f.get_int_setting("threshold").clamp(1, 8) as u32,
+                ),
+                None => (true, true, true, 2),
+            };
+        let slot = {
+            let items = self.items();
+            (9..36).find(|&slot| {
+                let Some(stack) = self.inventory.get(slot).and_then(|s| s.as_ref()) else {
+                    return false;
+                };
+                if stack.count >= threshold {
+                    return false;
+                }
+                let info = items.get(&stack.item);
+                let protected = (keep_tools && is_tool(&stack.item))
+                    || (keep_food && info.is_some_and(|i| i.food.is_some()))
+                    || (keep_blocks && info.is_some_and(|i| i.block.is_some()));
+                !protected
+            })
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        // One Throw click per sweep; the menu engine drops the whole stack.
+        self.menu_ops(&[(Some(slot), 1, horizon_client::menu::Input::Throw)]);
     }
 
     // --------------------------------------------------- weather

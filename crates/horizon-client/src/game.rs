@@ -5579,10 +5579,48 @@ impl Game<'_> {
     }
 
     /// An attack the Corz modules dispatch: the local world's or the remote
-    /// server's, silently or with the hand swing.
+    /// server's, silently or with the hand swing. Criticals gate here, so the
+    /// combat bots (Silent Aura, Trigger Bot) and the auto clicker all land
+    /// their hits as crits.
     pub(super) fn mod_attack_mob(&mut self, index: usize, silent: bool) {
         if index >= self.mobs.len() || self.spectator() {
             return;
+        }
+        if self.mod_menu.registry.is_enabled("crit_assist") {
+            let mode = self
+                .mod_menu
+                .registry
+                .get_feature("crit_assist")
+                .map_or(1, |f| f.get_enum_setting("mode"));
+            if !self.mod_menu.combat.is_falling {
+                if mode == 0 {
+                    // Legit: wait for the player's own fall.
+                    return;
+                }
+                // Packet: demand a jump from the movement system when on the
+                // ground with a charged, usable weapon, and hold for the
+                // fall. `auto_crit_jump_at` keeps the bots from attacking in
+                // the meantime (`crit_waiting`).
+                let scale = self.mod_attack_strength_scale();
+                let player = self.player.as_ref();
+                let on_ground = player.is_some_and(|p| p.ground.on_ground);
+                let blocked = player.is_some_and(|p| {
+                    self.potions.effects.get("blindness").is_some()
+                        || self.riding.is_some()
+                        || p.fluids.was_touching_water
+                        || p.sprinting
+                });
+                let jumping = self.mod_menu.combat.auto_crit_jump_at.is_some();
+                if on_ground && !blocked && scale > 0.9 && !jumping {
+                    if let Some(p) = self.player.as_mut() {
+                        // LocalPlayer.aiStep turns this into this tick's jump,
+                        // which the movement then sends to the server too.
+                        p.auto_jump_time = 1;
+                    }
+                    self.mod_menu.combat.auto_crit_jump_at = Some(Instant::now());
+                }
+                return;
+            }
         }
         // The crit this jump was waiting for landed (or the fallback fired):
         // the next one may start.
@@ -5595,6 +5633,9 @@ impl Game<'_> {
                 self.swing_arm();
             }
         }
+        // The attack happened: W-tap and Hit Select time their releases from
+        // it.
+        self.mod_menu.combat.note_attack(&self.mod_menu.registry);
     }
 
     /// The weapon charge (0.0 to 1.0), local or remote.
@@ -5657,7 +5698,6 @@ impl Game<'_> {
         let mut is_falling = false;
         let mut on_ground = true;
         let mut is_crit_ready = false;
-        let mut crit_blocked = true;
 
         if let Some(p) = self.player.as_ref() {
             on_ground = p.ground.on_ground;
@@ -5667,7 +5707,6 @@ impl Game<'_> {
                 && !p.sprinting;
             let restricted =
                 self.potions.effects.get("blindness").is_some() || self.riding.is_some();
-            crit_blocked = restricted || p.fluids.was_touching_water || p.sprinting;
             is_crit_ready = scale > 0.9 && is_falling && !restricted;
         }
 
@@ -5675,42 +5714,32 @@ impl Game<'_> {
         self.mod_menu.combat.is_on_ground = on_ground;
 
         let crit_assist_enabled = self.mod_menu.registry.is_enabled("crit_assist");
-        let crit_only_global = crit_assist_enabled
-            && self
-                .mod_menu
-                .registry
-                .get_feature("crit_assist")
-                .is_some_and(|f| f.get_bool_setting("crit_only"));
-        let crit_auto_jump = crit_assist_enabled
-            && self
-                .mod_menu
-                .registry
-                .get_feature("crit_assist")
-                .is_some_and(|f| f.get_bool_setting("auto_jump"));
+        // Mode: 0 = Legit (attack only while falling), 1 = Packet (jump for
+        // you so every attack crits). Both gate the combat bots below and
+        // `mod_attack_mob`; Packet's jump is demanded there, when an attack
+        // is actually wanted, so a charged weapon never wastes the fall.
+        let crit_mode = crit_assist_enabled
+            .then(|| {
+                self.mod_menu
+                    .registry
+                    .get_feature("crit_assist")
+                    .map_or(1, |f| f.get_enum_setting("mode"))
+            })
+            .unwrap_or(0);
+        let crit_auto_jump = crit_assist_enabled && crit_mode == 1;
+        let crit_only_global = crit_assist_enabled && crit_mode == 0;
 
-        if crit_auto_jump {
-            let now = Instant::now();
-            // A jump that never unblocked (a low ceiling, a server that
-            // ignores it) must not stop attacks for good.
-            let grace = Duration::from_millis(300);
-            if self
+        // A jump that never unblocked (a low ceiling, a server that ignores
+        // it) must not stop attacks for good.
+        let grace = Duration::from_millis(300);
+        if crit_auto_jump
+            && self
                 .mod_menu
                 .combat
                 .auto_crit_jump_at
-                .is_some_and(|at| now.duration_since(at) >= grace)
-            {
-                self.mod_menu.combat.auto_crit_jump_at = None;
-            }
-            // Jump only with the weapon charged: the fall then carries the
-            // charged hit instead of landing before it is ready.
-            if on_ground
-                && !crit_blocked
-                && scale > 0.9
-                && self.mod_menu.combat.auto_crit_jump_at.is_none()
-            {
-                self.pad.touch_tap(horizon_client::gamepad::Button::South);
-                self.mod_menu.combat.auto_crit_jump_at = Some(now);
-            }
+                .is_some_and(|at| Instant::now().duration_since(at) >= grace)
+        {
+            self.mod_menu.combat.auto_crit_jump_at = None;
         }
 
         // While the crit jump is in flight, an attack on the ground would
@@ -11014,6 +11043,14 @@ impl Game<'_> {
                     self.apply_mouse_look();
                     self.input_look(elapsed.as_secs_f32());
                     self.frame_aim_assist(elapsed.as_secs_f32());
+                    // The Corz menu's own animation clock: the fade-in
+                    // (`open_t`), the glow pulse (`time`), the toasts and the
+                    // accent mirror. On the frame clock so the menu still
+                    // animates on the paused screens the game tick skips.
+                    self.mod_menu.tick(elapsed.as_secs_f32());
+                    if let Some((sound, volume, pitch)) = self.mod_menu.take_ui_sound() {
+                        self.audio.play(sound, None, volume, pitch);
+                    }
                     self.kinetics_frame();
                     self.advance_flight();
                     self.tick_world_icon();

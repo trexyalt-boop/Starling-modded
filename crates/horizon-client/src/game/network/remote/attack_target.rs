@@ -30,6 +30,10 @@ impl Game<'_> {
                 self.remote_sweep_event(&kind, living);
             }
         }
+        // The Corz combat bookkeeping: W-tap and Hit Select open their windows
+        // for a manual remote hit too (the bots note their own in
+        // `mod_attack_mob`).
+        self.mod_menu.combat.note_attack(&self.mod_menu.registry);
         self.reset_attack_strength();
         true
     }

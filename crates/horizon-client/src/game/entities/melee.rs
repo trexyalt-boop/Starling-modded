@@ -204,6 +204,8 @@ impl Game<'_> {
         if !self.before_block(distance) || !self.held_range_allows(distance) {
             return false;
         }
+        // The Corz combat modules time their follow-ups from an actual hit.
+        self.mod_menu.combat.note_attack(&self.mod_menu.registry);
         self.attack_mob(index);
         // Minecraft.startAttack swings after the attack.
         self.swing_arm();

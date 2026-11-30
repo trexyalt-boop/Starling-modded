@@ -31,6 +31,8 @@ pub struct CombatSystem {
     pub auto_crit_jump_at: Option<Instant>,
     /// W-tap: sprint is released until this instant.
     pub wtap_until: Option<Instant>,
+    /// W-tap: sprint should be re-engaged once the release window closes.
+    pub wtap_reengage: bool,
     /// Hit select: attacks are held until this instant.
     pub hit_select_until: Option<Instant>,
     /// Last health seen, for Auto Jump Reset.
@@ -38,6 +40,10 @@ pub struct CombatSystem {
     pub pot_at: Instant,
     pub xp_at: Instant,
     pub pearl_at: Instant,
+    /// Last Trident Assist action, for its internal cooldown.
+    pub trident_at: Instant,
+    /// Last Inventory Cleaner sweep, so one drop is sent at a time.
+    pub cleaner_at: Instant,
     /// (slot to restore, when) after a Key Pearl swap.
     pub pearl_restore: Option<(usize, Instant)>,
     pub zoom: bool,
@@ -71,11 +77,14 @@ impl Default for CombatSystem {
             attack_cooldown_scale: 1.0,
             auto_crit_jump_at: None,
             wtap_until: None,
+            wtap_reengage: false,
             hit_select_until: None,
             last_health: 20.0,
             pot_at: now,
             xp_at: now,
             pearl_at: now,
+            trident_at: now,
+            cleaner_at: now,
             pearl_restore: None,
             zoom: false,
             zoom_progress: 0.0,
@@ -308,6 +317,7 @@ impl CombatSystem {
         if let Some(f) = registry.get_feature("w_tap").filter(|f| f.enabled) {
             let ticks = f.get_int_setting("hold_ticks").clamp(1, 6) as u64;
             self.wtap_until = Some(now + Duration::from_millis(ticks * 50));
+            self.wtap_reengage = true;
         }
     }
 

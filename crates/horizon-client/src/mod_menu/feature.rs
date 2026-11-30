@@ -480,26 +480,21 @@ impl FeatureRegistry {
         self.push(Feature::new(
             "crit_assist",
             "Criticals",
-            "Times your attacks to land critical hits; optionally jumps for you.",
+            "Lands your attacks as critical hits; Packet jumps for you, Legit waits for your own fall.",
             Combat,
             vec![
+                Setting::choice(
+                    "mode",
+                    "Mode",
+                    "Legit only attacks while you are falling; Packet jumps for you so every attack crits.",
+                    1,
+                    &["Legit", "Packet"],
+                ),
                 Setting::bool(
                     "hud_indicator",
                     "HUD Indicator",
                     "Show a CRIT READY badge below the crosshair.",
                     true,
-                ),
-                Setting::bool(
-                    "auto_jump",
-                    "Auto Jump",
-                    "Jump automatically when your weapon is charged.",
-                    false,
-                ),
-                Setting::bool(
-                    "crit_only",
-                    "Critical Only",
-                    "Hold attacks until you are falling.",
-                    false,
                 ),
             ],
         ));
