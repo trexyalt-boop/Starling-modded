@@ -102,8 +102,15 @@ impl ModMenu {
         self.config.animations
     }
 
+    /// The Notifications module is the switch for the corner toasts.
+    pub fn notifications_enabled(&self) -> bool {
+        self.registry.is_enabled("notifications")
+    }
+
     pub fn sounds_enabled(&self) -> bool {
-        self.config.sounds
+        // The Client Sounds module is the switch; `config.sounds` is its
+        // serialized mirror for older files.
+        self.registry.is_enabled("client_sounds")
     }
 
     pub fn sound_volume(&self) -> f32 {
@@ -217,7 +224,14 @@ impl ModMenu {
 
         // Toasts raised by the UI become notifications.
         if let Some((title, message)) = self.ui_state.take_toast() {
-            if self.config.notifications {
+            let kind_ok = match title.as_str() {
+                "Enabled" | "Disabled" => self
+                    .registry
+                    .get_feature("notifications")
+                    .is_none_or(|f| f.get_bool_setting("toggles")),
+                _ => true,
+            };
+            if self.notifications_enabled() && kind_ok {
                 let accent = self.palette.accent;
                 self.notifications.push(&title, &message, accent);
             }
@@ -303,7 +317,7 @@ impl ModMenu {
     }
 
     pub fn toast(&mut self, title: &str, message: &str) {
-        if !self.config.notifications {
+        if !self.notifications_enabled() {
             return;
         }
         let accent = self.palette.accent;
