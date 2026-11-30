@@ -1629,6 +1629,11 @@ pub fn handle_touch(
                     let h = card_height(f);
                     if py >= y && py <= y + h {
                         let feature = registry.features[real].clone();
+                        // Hover blip when the finger lands on a different card.
+                        if state.hover.as_deref() != Some(feature.id.as_str()) {
+                            state.hover = Some(feature.id.clone());
+                            state.sound(SoundKind::Hover);
+                        }
                         // A slider drags from the finger, so act on it at
                         // touch-down; every other card action waits for the
                         // finger to lift, so a drag scrolls the list instead
@@ -1650,6 +1655,7 @@ pub fn handle_touch(
                                 state.active_slider = Some((feature.id, key));
                             }
                             state.sound(SoundKind::Click);
+                            state.dragging_scroll = false;
                             return true;
                         }
                         state.pending_tap = Some((real, px, py));
