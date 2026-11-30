@@ -434,8 +434,8 @@ impl Game<'_> {
         }
         if stun_slam {
             use horizon_core::use_animation::UseAnimation;
-            let blocking = self.mobs[index].using_item > 0
-                && self.mobs[index].use_animation == UseAnimation::Block;
+            let blocking = self.mobs[index].extra.using_item > 0
+                && self.mobs[index].extra.use_animation == UseAnimation::Block;
             if blocking {
                 // Swap to an axe to strip the raised shield first.
                 if let Some(axe) = (0..9).find(|&s| {
