@@ -5738,8 +5738,12 @@ impl Game<'_> {
         if feat.get_bool_setting("only_players") && !mob.kind.id.ends_with("player") {
             return false;
         }
-        let extra = (feat.get_int_setting("delay").max(0) / 50).min(8);
-        mob.invulnerable > 10 + extra
+        // A server's mob copy does not carry `invulnerable` (that is the
+        // server's own field); the hurt event syncs `hurt_time`, the 10-tick
+        // window the target spends unable to take a full hit. Wait for it to
+        // close, plus the configured extra delay.
+        let extra = (feat.get_int_setting("delay").max(0) / 50).min(6);
+        mob.hurt_time > extra
     }
 
     /// The weapon charge (0.0 to 1.0), local or remote.
