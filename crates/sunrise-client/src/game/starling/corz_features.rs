@@ -342,7 +342,7 @@ impl Game<'_> {
         let feat = self.mod_menu.registry.get_feature("auto_clicker");
         let require_mouse = feat.is_none_or(|f| f.get_bool_setting("require_mouse"));
         let weapons_only = feat.is_none_or(|f| f.get_bool_setting("only_weapons"));
-        if require_mouse && !self.left {
+        if require_mouse && !self.mapped_key_down("key.attack") {
             return;
         }
         if weapons_only {
