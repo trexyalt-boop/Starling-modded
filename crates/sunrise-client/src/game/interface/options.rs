@@ -1048,8 +1048,11 @@ impl Game<'_> {
             self.replay.playing(),
         );
         self.settings.fullbright_held = held;
+        // The Corz Fullbright module is a cheat: it lights the world on any
+        // server, so the "held" rule for Horizon's own toggle does not apply.
+        let module = self.mod_menu.registry.is_enabled("fullbright");
         if let Some(r) = self.renderer.as_mut() {
-            r.fullbright = self.settings.extras.fullbright && !held;
+            r.fullbright = module || (self.settings.extras.fullbright && !held);
         }
     }
 }

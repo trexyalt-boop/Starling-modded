@@ -53,6 +53,10 @@ impl Game<'_> {
             // A row reaches Player.attack but hurtClient is false.
             self.remote_sweep_event(kind, false);
         }
+        // The Corz combat bookkeeping: W-tap and Hit Select open their windows
+        // for a manual remote hit too (the bots note their own in
+        // `mod_attack_mob`).
+        self.mod_menu.combat.note_attack(&self.mod_menu.registry);
         self.reset_attack_strength();
         if let Some(remote) = self.remote.as_mut()
             && remote.abilities.instabuild
@@ -271,5 +275,29 @@ mod tests {
                 }
             });
         });
+    }
+    /// The Corz modules' remote attack on a mob: the server's attack with the
+    /// hand swing and Punch when not silent, and neither when silent.
+    pub(in crate::game) fn remote_attack_mob(&mut self, mob: usize, silent: bool) {
+        if mob >= self.mobs.len() {
+            return;
+        }
+        let id = self.mobs[mob].id as i32;
+        // The eye-to-hitbox distance `held_range_allows` checks, as the
+        // interact packet's own.
+        let distance = match self.eye_position() {
+            Some(eye) => self.mobs[mob]
+                .bounds()
+                .distance_squared_to_point(Vec3::new(eye[0], eye[1], eye[2]))
+                .sqrt(),
+            None => 0.0,
+        };
+        if !self.remote_attack_entity(id, distance) {
+            return;
+        }
+        if !silent {
+            self.swing_arm();
+            self.send(S::Punch(sunrise_protocol::packets::Empty));
+        }
     }
 }

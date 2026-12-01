@@ -192,6 +192,36 @@ impl Game<'_> {
             self.focus_after_run = Some(focused);
             return;
         }
+        // The Corz menu owns touches and keys while it is open (or while a
+        // module bind or the floating button needs the event). A consumed
+        // event never reaches the game.
+        if let WindowEvent::Touch(touch) = &event {
+            let size = self.touch_size();
+            let scale = HudBatch::new(size, self.settings.gui_scale_inputs()).scale;
+            if self.mod_menu.touch_event(
+                touch.phase,
+                [touch.location.x as f32, touch.location.y as f32],
+                touch.id,
+                scale,
+                &self.gui.atlas,
+            ) {
+                return;
+            }
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = &event {
+            let name = match event.physical_key {
+                PhysicalKey::Code(code) => crate::mod_menu::ModMenu::key_name(code),
+                PhysicalKey::Unidentified(_) => None,
+            };
+            if self.mod_menu.keyboard(
+                name,
+                event.text.as_deref(),
+                event.state.is_pressed(),
+                event.repeat,
+            ) {
+                return;
+            }
+        }
         self.save_when_focus_leaves(&event);
         #[cfg(target_os = "android")]
         self.sync_interface_cursor(self.touch_size());

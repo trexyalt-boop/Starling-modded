@@ -1408,6 +1408,9 @@ mod native_hooks;
 // Starling's own game modules (game/starling/): Sunrise names each of its modules here, so these are named too.
 #[path = "game/starling/build_mining.rs"]
 mod build_mining;
+// Corz: the module bodies live in this file, out of game.rs.
+#[path = "game/starling/corz_features.rs"]
+mod corz_features;
 #[path = "game/starling/creative_shift.rs"]
 mod creative_shift;
 #[path = "game/starling/diagnostics.rs"]
@@ -3839,6 +3842,8 @@ struct Game<'a> {
     touch: touch::Touch,
     #[cfg(target_os = "android")]
     mobile: mobile_controls::MobileControls,
+    /// Corz menu: feature registry, ClickGUI state, combat bookkeeping, toasts.
+    mod_menu: crate::mod_menu::ModMenu,
     /// What the player plays with: the touch controls show while it is the touch screen
     /// (game/input_mode.rs).
     input_mode: sunrise_client::input_mode::InputMode,
@@ -7662,6 +7667,20 @@ impl Game<'_> {
         if self.destroy_delay > 0 {
             return Ok(());
         }
+        let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        let block_name = self.res.facts().get(state).name.clone();
+        // Auto Tool: remember the slot the player started with and switch to
+        // the best tool for this block while it is being mined.
+        if self.mod_menu.registry.is_enabled("auto_tool") {
+            if self.mining.as_ref().is_none_or(|m| m.pos != hit.pos)
+                && self.mod_menu.combat.prev_tool_slot.is_none()
+            {
+                self.mod_menu.combat.prev_tool_slot = Some(self.selected);
+            }
+            self.mod_auto_tool(&block_name);
+        } else if let Some(slot) = self.mod_menu.combat.prev_tool_slot.take() {
+            self.selected = slot.min(8);
+        }
         if self.mining.as_ref().is_none_or(|m| m.pos != hit.pos) {
             self.attack_block(hit.pos)?;
             self.mining = Some(Mining {
@@ -7673,7 +7692,7 @@ impl Game<'_> {
             });
         }
         // BlockState.getDestroyProgress each tick: a block Part may answer for an unbreakable block.
-        let progress = self.destroy_progress(hit.pos);
+        let mut progress = self.destroy_progress(hit.pos);
         let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
         if progress == 0.0 && self.res.facts().get(state).hardness < 0.0 {
             // The server still counts its destroy ticks on an unbreakable block.
@@ -7683,6 +7702,16 @@ impl Game<'_> {
             let (pos, ticks) = (m.pos, m.ticks);
             self.destroy_progress_event(pos, hit.face, ticks);
             return Ok(());
+        }
+        // Fast Break: multiply the block's destroy speed.
+        if self.mod_menu.registry.is_enabled("fastbreak") {
+            let mult = self
+                .mod_menu
+                .registry
+                .get_feature("fastbreak")
+                .map_or(1.3, |f| f.get_float_setting("multiplier"))
+                .clamp(1.0, 3.0);
+            progress *= mult;
         }
         self.swing_arm();
         let m = self.mining.as_mut().ok_or("mining")?;
@@ -7703,6 +7732,9 @@ impl Game<'_> {
         if m.progress >= 1.0 && (self.lan_acting.is_none() || m.ticks == 1) {
             let pos = m.pos;
             self.mining = None;
+            if let Some(slot) = self.mod_menu.combat.prev_tool_slot.take() {
+                self.selected = slot.min(8);
+            }
             self.break_block(pos)?;
             self.destroy_delay = 5;
         }
@@ -7903,6 +7935,7 @@ impl Game<'_> {
         self.abort_open_transactions();
         self.update_interaction_ranges();
         self.tick_client_lead()?;
+        self.tick_mod_menu();
         if self.remote.is_some() {
             return self.with_residency_tick(Self::tick_remote);
         }
@@ -8615,7 +8648,686 @@ impl Game<'_> {
         if show_hud {
             self.draw_pad_guide(&mut batch, guide_from);
         }
+        self.draw_mod_menu_and_visuals(&mut batch);
         batch
+    }
+
+    /// Renders the Corz modules' world visuals (ESP, Target HUD, coords) and the
+    /// ClickGUI window over the finished HUD batch.
+    fn draw_mod_menu_and_visuals(&mut self, batch: &mut HudBatch) {
+        if let Some(cam) = self.native_camera_frame.as_ref() {
+            let p_pos = self
+                .player
+                .as_ref()
+                .map_or(cam.position, |p| [p.position.x, p.position.y, p.position.z]);
+            let (p_yaw, p_pitch) = self
+                .player
+                .as_ref()
+                .map_or((cam.yaw, cam.pitch), |p| (p.yaw, p.pitch));
+
+            // Every mob, as the ESP and Target HUD read them.
+            let mobs: Vec<_> = self
+                .mobs
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    (
+                        i,
+                        m.id,
+                        m.kind.id.as_str(),
+                        m.custom_name.as_deref(),
+                        [m.position.x, m.position.y, m.position.z],
+                        m.bounds(),
+                        m.health,
+                        m.kind.max_health,
+                    )
+                })
+                .collect();
+
+            // Totems in the inventory and the offhand, for the Totem Counter.
+            let totems = self
+                .inventory
+                .iter()
+                .filter_map(|s| s.as_ref())
+                .filter(|s| &*s.item == "minecraft:totem_of_undying" && s.count > 0)
+                .count();
+            let offhand_totem = self
+                .offhand
+                .as_ref()
+                .is_some_and(|s| &*s.item == "minecraft:totem_of_undying" && s.count > 0);
+
+            // The block under the crosshair, for Block Highlight.
+            let target_block = self.pick().map(|hit| {
+                (
+                    hit.pos,
+                    sunrise_core::geometry::Aabb::block(sunrise_core::position::BlockPos::new(
+                        hit.pos[0], hit.pos[1], hit.pos[2],
+                    )),
+                )
+            });
+
+            // Small snapshots so the renderer's `&mut mod_menu` borrow stays
+            // clear of `self`.
+            let storage = self.mod_menu.combat.storage.clone();
+            let waypoints = self.mod_menu.config.waypoints.clone();
+            let trails = self.mod_menu.combat.trails.clone();
+            let jump_rings = self.mod_menu.combat.jump_rings.clone();
+
+            let data = crate::mod_menu::HudData {
+                cam_pos: cam.position,
+                cam_view: cam.view,
+                cam_proj: cam.projection,
+                cam_fov: cam.fov_degrees,
+                player_pos: p_pos,
+                player_yaw: p_yaw,
+                player_pitch: p_pitch,
+                biome: self.dim.id(),
+                dimension: self.dim.id(),
+                fps: self.fps,
+                mobs: &mobs,
+                storage: &storage,
+                waypoints: &waypoints,
+                trails: &trails,
+                jump_rings: &jump_rings,
+                totems,
+                offhand_totem,
+                target_block,
+                falling: self.mod_menu.combat.is_falling,
+                attack_scale: self.mod_menu.combat.attack_cooldown_scale,
+            };
+            self.mod_menu.render_visuals(batch, &self.gui.atlas, &data);
+        }
+
+        // The menu window and its floating toggle button.
+        self.mod_menu.render_menu(batch, &self.gui.atlas);
+    }
+
+    /// An attack the Corz modules dispatch: the local world's or the remote
+    /// server's, silently or with the hand swing. Criticals gate here, so the
+    /// combat bots (Silent Aura, Trigger Bot) and the auto clicker all land
+    /// their hits as crits.
+    pub(super) fn mod_attack_mob(&mut self, index: usize, silent: bool) {
+        if index >= self.mobs.len() || self.spectator() {
+            return;
+        }
+        if self.mod_menu.registry.is_enabled("crit_assist") {
+            let mode = self
+                .mod_menu
+                .registry
+                .get_feature("crit_assist")
+                .map_or(1, |f| f.get_enum_setting("mode"));
+            // A crit needs the server to have been sent a fall (onGround off,
+            // fallDistance above 0) *and* no sprint on the move before the
+            // attack. The attack packet goes out before this tick's movement,
+            // so the sequence releases sprint one tick, jumps, and only hits
+            // once the client itself is falling.
+            if self.mod_menu.combat.crit_started.is_some() {
+                if self.mod_menu.combat.is_falling {
+                    // The fall arrived with sprint still released: hit now.
+                    self.mod_menu.combat.crit_started = None;
+                } else {
+                    // Keep the jump alive if the ground was regained.
+                    let scale = self.mod_attack_strength_scale();
+                    let can_jump = self.mod_menu.combat.is_on_ground
+                        && mode == 1
+                        && scale > 0.9
+                        && !self.crit_blocked();
+                    if can_jump && let Some(p) = self.player.as_mut() {
+                        p.auto_jump_time = 1;
+                    }
+                    return;
+                }
+            } else {
+                let ready = self.mod_menu.combat.is_falling;
+                let warming = self.mod_menu.combat.falling_raw;
+                if !ready {
+                    if mode == 0 {
+                        // Legit: wait for the player's own fall, but release
+                        // the sprint so that fall can land as a crit.
+                        if !warming {
+                            return;
+                        }
+                    } else if !warming {
+                        // Packet, on the ground (or rising): jump for the
+                        // player so the attack has a fall to land in.
+                        if self.crit_blocked() {
+                            return;
+                        }
+                        let scale = self.mod_attack_strength_scale();
+                        if scale <= 0.9 {
+                            // Still charging: a jump now would waste it.
+                            return;
+                        }
+                        if self.mod_menu.combat.is_on_ground
+                            && let Some(p) = self.player.as_mut()
+                        {
+                            // LocalPlayer.aiStep turns this into this tick's
+                            // jump, sent to the server too.
+                            p.auto_jump_time = 1;
+                        }
+                    }
+                    self.mod_menu.combat.crit_started = Some(Instant::now());
+                    // Release sprint now; the suppressed sprint tick sends it
+                    // before the next attack.
+                    if let Some(p) = self.player.as_mut() {
+                        let _ = p.set_sprinting(false);
+                    }
+                    return;
+                }
+            }
+        }
+        // The crit this sequence waited for landed (or the fallback fired):
+        // the next one may start.
+        self.mod_menu.combat.crit_started = None;
+        // Hit Select: a hit inside the target's hurt window is wasted, so
+        // wait until the window is about to open.
+        if self.mod_menu.registry.is_enabled("hit_select") && self.hit_select_holds(index) {
+            self.mod_menu.combat.crit_started = None;
+            return;
+        }
+        if self.remote.is_some() {
+            self.remote_attack_mob(index, silent);
+        } else {
+            self.attack_mob(index);
+            if !silent {
+                self.swing_arm();
+            }
+        }
+        // The attack happened: W-tap and Hit Select time their releases from
+        // it.
+        self.mod_menu.combat.note_attack(&self.mod_menu.registry);
+    }
+
+    /// Queues a manual click for a crit when Criticals is on and the hit can
+    /// still land as one. `true` means the click was consumed (the hit fires
+    /// later, from `tick_mod_menu`, once the fall arrives).
+    pub(super) fn crit_queue_manual(&mut self, index: usize) -> bool {
+        if !self.mod_menu.registry.is_enabled("crit_assist") {
+            return false;
+        }
+        if self.mod_menu.combat.is_crit_ready {
+            // This click crits on its own; drop any older queued click.
+            self.mod_menu.combat.crit_pending = None;
+            return false;
+        }
+        // A crit is impossible (blind, riding, in water): play the click.
+        if self.crit_blocked() {
+            return false;
+        }
+        // A click already waits for its fall: take this one with it.
+        if self.mod_menu.combat.crit_pending.is_some() {
+            return true;
+        }
+        let mode = self
+            .mod_menu
+            .registry
+            .get_feature("crit_assist")
+            .map_or(1, |f| f.get_enum_setting("mode"));
+        // Legit only helps a fall that is already happening; a click on the
+        // ground is played normally.
+        if mode == 0 && !self.mod_menu.combat.falling_raw {
+            return false;
+        }
+        self.mod_menu.combat.crit_pending = Some((index, false));
+        self.mod_menu.combat.crit_pending_at = Instant::now();
+        self.mod_attack_mob(index, false);
+        true
+    }
+
+    /// Whether a crit is impossible right now: blind, riding, in water.
+    fn crit_blocked(&self) -> bool {
+        self.potions.effects.get("blindness").is_some()
+            || self.riding.is_some()
+            || self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.fluids.was_touching_water || p.on_climbable)
+    }
+
+    /// Hit Select: `mob` is still inside its damage cooldown (20 ticks after a
+    /// hit; a new hit only counts above 10), so a click now would be wasted.
+    /// `delay` broadens the wait by that many ticks' worth of milliseconds.
+    fn hit_select_holds(&self, index: usize) -> bool {
+        let Some(feat) = self
+            .mod_menu
+            .registry
+            .get_feature("hit_select")
+            .filter(|f| f.enabled)
+        else {
+            return false;
+        };
+        let Some(mob) = self.mobs.get(index) else {
+            return false;
+        };
+        if feat.get_bool_setting("only_players") && !mob.kind.id.ends_with("player") {
+            return false;
+        }
+        // A server's mob copy does not carry `invulnerable` (that is the
+        // server's own field); the hurt event syncs `hurt_time`, the 10-tick
+        // window the target spends unable to take a full hit. Wait for it to
+        // close, plus the configured extra delay.
+        let extra = (feat.get_int_setting("delay").max(0) / 50).min(6);
+        mob.hurt_time > extra
+    }
+
+    /// The weapon charge (0.0 to 1.0), local or remote.
+    pub(super) fn mod_attack_strength_scale(&self) -> f32 {
+        if self.remote.is_some() {
+            let speed = self.main_hand_attack_speed();
+            self.hand_strength.scale(0.5, speed)
+        } else {
+            self.attack_strength_scale()
+        }
+    }
+
+    /// The Corz modules' per-tick work: Fullbright, Fast Place, Time Changer,
+    /// Auto Sprint, the crit state and the combat bots.
+    fn tick_mod_menu(&mut self) {
+        // The Corz gameplay modules (zoom, storage, trails, auto pot/xp, key
+        // pearl, auto clicker, movement helpers, weather...).
+        self.tick_corz_features();
+        // Fullbright is the renderer's lightmap flag, kept by `hold_fullbright`
+        // each tick (it also honours the Corz module).
+
+        // Fast Place: shorten the block-placement delay.
+        if self.mod_menu.registry.is_enabled("fast_place") {
+            let delay_ticks =
+                self.mod_menu
+                    .registry
+                    .get_feature("fast_place")
+                    .map_or(0.0, |f| f.get_float_setting("delay_ticks")) as u32;
+            if self.use_delay > delay_ticks {
+                self.use_delay = delay_ticks;
+            }
+        }
+
+        // Time Changer: the client-side day time.
+        if self.mod_menu.registry.is_enabled("time_changer") {
+            if let Some(f) = self.mod_menu.registry.get_feature("time_changer") {
+                self.world.day_time = f.get_float_setting("time") as i64;
+            }
+        }
+
+        // Auto Sprint: sprint while moving forward, unless a W-tap or crit
+        // sequence is holding sprint off this tick.
+        if self.mod_menu.registry.is_enabled("auto_sprint")
+            && !self.mod_menu.combat.sprint_suppressed()
+        {
+            if let Some(p) = self.player.as_mut() {
+                if p.applied_input[1] > 0.0
+                    && !p.shift_key_down
+                    && !p.mobility_restricted
+                    && !p.sprinting
+                {
+                    // Through the setter so the speed modifier and the
+                    // server's START_SPRINTING both happen.
+                    let _ = p.set_sprinting(true);
+                }
+            }
+        }
+
+        // The attack cooldown and the crit state the bots decide with.
+        let scale = self.mod_attack_strength_scale();
+        self.mod_menu.combat.attack_cooldown_scale = scale;
+
+        let mut is_falling = false;
+        let mut falling_raw = false;
+        let mut is_sprinting = false;
+        let mut on_ground = true;
+        let mut is_crit_ready = false;
+
+        if let Some(p) = self.player.as_ref() {
+            on_ground = p.ground.on_ground;
+            is_sprinting = p.sprinting;
+            falling_raw = !p.ground.on_ground
+                && p.fall_distance > 0.0
+                && !p.fluids.was_touching_water
+                && !p.on_climbable;
+            is_falling = falling_raw && !p.sprinting;
+            let restricted =
+                self.potions.effects.get("blindness").is_some() || self.riding.is_some();
+            is_crit_ready = scale > 0.9 && is_falling && !restricted;
+        }
+
+        self.mod_menu.combat.is_falling = is_falling;
+        self.mod_menu.combat.falling_raw = falling_raw;
+        self.mod_menu.combat.is_sprinting = is_sprinting;
+        self.mod_menu.combat.is_on_ground = on_ground;
+        self.mod_menu.combat.is_crit_ready = is_crit_ready;
+
+        let crit_assist_enabled = self.mod_menu.registry.is_enabled("crit_assist");
+        // Mode: 0 = Legit (attack only while falling), 1 = Packet (jump for
+        // you so every attack crits). Both gate the combat bots below and
+        // `mod_attack_mob`; Packet's jump is demanded there, when an attack
+        // is actually wanted, so a charged weapon never wastes the fall.
+        let crit_mode = crit_assist_enabled
+            .then(|| {
+                self.mod_menu
+                    .registry
+                    .get_feature("crit_assist")
+                    .map_or(1, |f| f.get_enum_setting("mode"))
+            })
+            .unwrap_or(0);
+        let crit_only_global = crit_assist_enabled && crit_mode == 0;
+
+        // A crit sequence that never found a fall (a low ceiling, a server
+        // that drops the jump) must not hold sprint and the bots forever.
+        if self
+            .mod_menu
+            .combat
+            .crit_started
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1200))
+        {
+            self.mod_menu.combat.crit_started = None;
+        }
+
+        // While the crit sequence runs, a hit on the ground would lose the
+        // crit: wait for the fall, or for the fallback above.
+        let crit_waiting = self.mod_menu.combat.crit_started.is_some() && !is_crit_ready;
+
+        // Drop a stale Target HUD target.
+        if let Some(curr) = &self.mod_menu.combat.current_target {
+            if curr.index >= self.mobs.len()
+                || self.mobs[curr.index].health <= 0.0
+                || self.mobs[curr.index].removed
+            {
+                self.mod_menu.combat.current_target = None;
+            }
+        }
+
+        // A manual click queued for its crit: drive the sequence and fire when
+        // the fall arrives. A target that never lets the crit land is dropped.
+        if let Some((index, silent)) = self.mod_menu.combat.crit_pending {
+            let live = index < self.mobs.len()
+                && !self.mobs[index].removed
+                && self.mobs[index].health > 0.0;
+            if !live || self.mod_menu.combat.crit_pending_at.elapsed() >= Duration::from_secs(2) {
+                self.mod_menu.combat.crit_pending = None;
+            } else if self.mod_menu.combat.is_crit_ready {
+                self.mod_menu.combat.crit_pending = None;
+                self.mod_attack_mob(index, silent);
+            } else {
+                self.mod_attack_mob(index, silent);
+            }
+        }
+
+        // Silent Aura: attack the best reachable candidate without swinging.
+        if self.mod_menu.registry.is_enabled("silent_aura") {
+            let view = self
+                .player
+                .as_ref()
+                .map(|p| ([p.position.x, p.position.y, p.position.z], p.yaw, p.pitch));
+
+            if let Some((p_pos, p_yaw, p_pitch)) = view {
+                // Only entities the server will accept: alive, present, inside
+                // the vanilla eye-to-hitbox reach (`handleAttack` drops the rest).
+                let mut reachable = Vec::new();
+                for i in 0..self.mobs.len() {
+                    if self.mobs[i].removed || self.mobs[i].health <= 0.0 {
+                        continue;
+                    }
+                    let bounds = self.mobs[i].bounds();
+                    if self.within_attack_range(&bounds) {
+                        reachable.push(i);
+                    }
+                }
+
+                let mobs_iter = self
+                    .mobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| reachable.contains(i))
+                    .map(|(i, m)| {
+                        (
+                            i,
+                            m.id,
+                            m.kind.id.as_str(),
+                            m.custom_name.as_deref(),
+                            [m.position.x, m.position.y, m.position.z],
+                            m.health,
+                            m.kind.max_health,
+                        )
+                    });
+
+                let target = self.mod_menu.combat.find_target_for(
+                    "silent_aura",
+                    &self.mod_menu.registry,
+                    p_pos,
+                    p_yaw,
+                    p_pitch,
+                    mobs_iter,
+                );
+
+                if let Some(target) = target {
+                    let feat = self.mod_menu.registry.get_feature("silent_aura");
+                    let cooldown_sync = feat.map_or(true, |f| f.get_bool_setting("cooldown_sync"));
+                    let silent = feat.map_or(true, |f| f.get_bool_setting("silent_swing"));
+
+                    let can_cooldown = !cooldown_sync || scale >= 0.9;
+                    // Packet mode calls in every tick (`mod_attack_mob` advances or
+                    // finishes the crit there); Legit also calls in mid-fall so
+                    // it can release the sprint that is blocking the crit.
+                    let can_crit = is_crit_ready
+                        || crit_waiting
+                        || !crit_only_global
+                        || self.mod_menu.combat.falling_raw;
+
+                    if can_cooldown && can_crit && !self.mod_menu.combat.clicks_held() {
+                        if self
+                            .mod_menu
+                            .combat
+                            .should_attack_feature("silent_aura", &self.mod_menu.registry)
+                        {
+                            if target.index < self.mobs.len()
+                                && !self.mobs[target.index].removed
+                                && self.mobs[target.index].health > 0.0
+                            {
+                                self.mod_attack_mob(target.index, silent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Combat Test: a controlled simulated attack on the best target.
+        if self.mod_menu.registry.is_enabled("combat_test") {
+            if let Some(p) = &self.player {
+                let p_pos = [p.position.x, p.position.y, p.position.z];
+                let p_yaw = p.yaw;
+                let p_pitch = p.pitch;
+
+                let mobs_iter = self.mobs.iter().enumerate().map(|(i, m)| {
+                    (
+                        i,
+                        m.id,
+                        m.kind.id.as_str(),
+                        m.custom_name.as_deref(),
+                        [m.position.x, m.position.y, m.position.z],
+                        m.health,
+                        m.kind.max_health,
+                    )
+                });
+
+                let target = self.mod_menu.combat.find_best_target(
+                    &self.mod_menu.registry,
+                    p_pos,
+                    p_yaw,
+                    p_pitch,
+                    mobs_iter,
+                );
+
+                if let Some(target) = target {
+                    let feat = self.mod_menu.registry.get_feature("combat_test");
+                    let cooldown_sync = feat.map_or(true, |f| f.get_bool_setting("cooldown_sync"));
+
+                    let can_cooldown = !cooldown_sync || scale >= 0.9;
+                    // Packet mode calls in every tick (`mod_attack_mob` advances or
+                    // finishes the crit there); Legit also calls in mid-fall so
+                    // it can release the sprint that is blocking the crit.
+                    let can_crit = is_crit_ready
+                        || crit_waiting
+                        || !crit_only_global
+                        || self.mod_menu.combat.falling_raw;
+
+                    if can_cooldown && can_crit && !self.mod_menu.combat.clicks_held() {
+                        if self.mod_menu.combat.should_attack(&self.mod_menu.registry) {
+                            if target.index < self.mobs.len() {
+                                self.mod_attack_mob(target.index, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Trigger Bot: attack when the crosshair is on an entity.
+        if self.mod_menu.registry.is_enabled("trigger_bot") {
+            if let Some((index, distance, _)) = self.mob_hit() {
+                if index < self.mobs.len()
+                    && self.mobs[index].health > 0.0
+                    && !self.mobs[index].removed
+                {
+                    let target_kind = self.mobs[index].kind.id.clone();
+                    let display_name = self.mobs[index].custom_name.clone().unwrap_or_else(|| {
+                        target_kind.trim_start_matches("minecraft:").to_string()
+                    });
+                    self.mod_menu.combat.current_target =
+                        Some(crate::mod_menu::combat::TargetCandidate {
+                            index,
+                            id: self.mobs[index].id,
+                            name: display_name,
+                            kind: target_kind,
+                            position: [
+                                self.mobs[index].position.x,
+                                self.mobs[index].position.y,
+                                self.mobs[index].position.z,
+                            ],
+                            distance: distance as f32,
+                            health: self.mobs[index].health,
+                            max_health: self.mobs[index].kind.max_health,
+                            angle: 0.0,
+                        });
+
+                    let feat = self.mod_menu.registry.get_feature("trigger_bot");
+                    let require_weapon =
+                        feat.map_or(false, |f| f.get_bool_setting("require_weapon"));
+                    let cooldown_sync = feat.map_or(true, |f| f.get_bool_setting("cooldown_sync"));
+                    let crit_only =
+                        feat.map_or(false, |f| f.get_bool_setting("crit_only")) || crit_only_global;
+
+                    let is_weapon = !require_weapon
+                        || self.held().is_some_and(|s| {
+                            let id = s.item.as_ref();
+                            id.contains("sword")
+                                || id.contains("axe")
+                                || id.contains("spear")
+                                || id.contains("mace")
+                                || id.contains("trident")
+                        });
+
+                    let can_cooldown = !cooldown_sync || scale >= 0.9;
+                    let can_crit = is_crit_ready
+                        || crit_waiting
+                        || !crit_only
+                        || self.mod_menu.combat.falling_raw;
+
+                    if is_weapon
+                        && can_cooldown
+                        && can_crit
+                        && !self.mod_menu.combat.clicks_held()
+                        && self.before_block(distance)
+                        && self.held_range_allows(distance)
+                    {
+                        if self
+                            .mod_menu
+                            .combat
+                            .should_attack_feature("trigger_bot", &self.mod_menu.registry)
+                        {
+                            self.mod_attack_mob(index, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Aim Assist: eases the view toward the closest entity inside the aim
+    /// cone, once per frame (so the turn is smooth at any frame rate). It
+    /// only nudges the view, never attacks, and does nothing on a screen.
+    fn frame_aim_assist(&mut self, dt: f32) {
+        if !self.mod_menu.registry.is_enabled("aim_assist") || self.screen != Screen::Playing {
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.1);
+        if dt <= 0.0 {
+            return;
+        }
+        if self.spectator() {
+            return;
+        }
+        let Some((p_pos, p_yaw, p_pitch)) = self
+            .player
+            .as_ref()
+            .map(|p| ([p.position.x, p.position.y, p.position.z], p.yaw, p.pitch))
+        else {
+            return;
+        };
+
+        let mobs_iter = self
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.removed && m.health > 0.0)
+            .map(|(i, m)| {
+                (
+                    i,
+                    m.id,
+                    m.kind.id.as_str(),
+                    m.custom_name.as_deref(),
+                    [m.position.x, m.position.y, m.position.z],
+                    m.health,
+                    m.kind.max_health,
+                )
+            });
+        let Some(target) = self.mod_menu.combat.find_target_for(
+            "aim_assist",
+            &self.mod_menu.registry,
+            p_pos,
+            p_yaw,
+            p_pitch,
+            mobs_iter,
+        ) else {
+            return;
+        };
+        if target.index >= self.mobs.len() || self.mobs[target.index].removed {
+            return;
+        }
+        let Some(eye) = self.eye_position() else {
+            return;
+        };
+
+        let aim = self.mobs[target.index].bounds().center();
+        let (want_yaw, want_pitch) = crate::mod_menu::combat::look_at(eye, [aim.x, aim.y, aim.z]);
+        let speed = self
+            .mod_menu
+            .registry
+            .get_feature("aim_assist")
+            .map_or(0.35, |f| f.get_float_setting("speed"))
+            .clamp(0.05, 1.0);
+
+        // `speed` was the fraction turned per 20 Hz tick; the same time
+        // constant per second is a frame-rate independent ease.
+        let rate = -(1.0 - speed.clamp(0.01, 0.99)).ln() * 20.0;
+        let alpha = 1.0 - (-rate * dt).exp();
+        let dyaw = crate::mod_menu::combat::wrap_degrees(want_yaw - self.yaw);
+        self.yaw = crate::mod_menu::combat::wrap_degrees(self.yaw + dyaw * alpha);
+        self.pitch = (self.pitch + (want_pitch - self.pitch) * alpha).clamp(-90.0, 90.0);
+
+        if let Some(p) = self.player.as_mut() {
+            p.yaw = self.yaw;
+            p.pitch = self.pitch;
+        }
     }
 
     pub(super) fn close_container(&mut self) {
@@ -13982,6 +14694,15 @@ impl Game<'_> {
                     self.follow_retry()?;
                     self.apply_mouse_look();
                     self.input_look(elapsed.as_secs_f32());
+                    self.frame_aim_assist(elapsed.as_secs_f32());
+                    // The Corz menu's own animation clock: the fade-in
+                    // (`open_t`), the glow pulse (`time`), the toasts and the
+                    // accent mirror. On the frame clock so the menu still
+                    // animates on the paused screens the game tick skips.
+                    self.mod_menu.tick(elapsed.as_secs_f32());
+                    if let Some((sound, volume, pitch)) = self.mod_menu.take_ui_sound() {
+                        self.audio.play(sound, None, volume, pitch);
+                    }
                     self.advance_flight();
                     self.tick_world_icon();
                     let ticked = Instant::now();
@@ -15007,6 +15728,7 @@ impl<'a> Game<'a> {
             touch: Default::default(),
             #[cfg(target_os = "android")]
             mobile: Default::default(),
+            mod_menu: crate::mod_menu::ModMenu::new(),
             input_mode: sunrise_client::input_mode::InputMode::first(cfg!(target_os = "android")),
             frames: 0,
             menu_blur_kept: false,

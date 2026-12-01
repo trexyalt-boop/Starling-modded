@@ -161,6 +161,19 @@ impl Game<'_> {
         pressed: bool,
         repeat: bool,
     ) -> Result<()> {
+        // Mod menu shortcuts act in gameplay only, and never take a key the
+        // player's own controls already use: vanilla wins that key.
+        if pressed
+            && !repeat
+            && self.screen == Screen::Playing
+            && self.title.is_none()
+            && !self.dialog_open()
+        {
+            let vanilla_bound = self.settings.keys.is_bound(key);
+            if self.mod_menu.handle_shortcut(key, vanilla_bound) {
+                return Ok(());
+            }
+        }
         self.mapped_key_event_from(key, pressed, repeat, Source::Keyboard)
     }
     /// Apply a physical key edge from `source` to every mapping bound to it, once per binding
@@ -590,7 +603,9 @@ impl Game<'_> {
             right: self.mapped_key_down("key.right"),
             jump: self.mapped_key_down("key.jump"),
             shift: self.mapped_key_down("key.sneak"),
-            sprint: self.mapped_key_down("key.sprint"),
+            // Corz: a W-tap release or a crit sequence holds sprint off this
+            // tick, on the input the server reads too.
+            sprint: self.mapped_key_down("key.sprint") && !self.mod_menu.combat.sprint_suppressed(),
             ..Keys::default()
         }
         .with_stick(stick);

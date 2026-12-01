@@ -121,6 +121,13 @@ impl Game<'_> {
         if let Some(hit) = self.crosshair_entity_hit() {
             // A range rejection is still an entity hit: skip the attack, but swing below.
             if let Some(distance) = self.attack_hit_distance(hit.point) {
+                // Corz Criticals: a click that cannot crit yet is queued, the
+                // sprint release (and Packet jump) runs, and it lands on the fall.
+                if let Some(i) = self.mobs.iter().position(|m| m.id as i32 == hit.id)
+                    && self.crit_queue_manual(i)
+                {
+                    return true;
+                }
                 self.remote_attack_entity(hit.id, distance);
             }
         } else if let Some(hit) = self.pick() {
