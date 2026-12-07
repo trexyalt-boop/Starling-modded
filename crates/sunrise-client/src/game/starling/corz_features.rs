@@ -253,6 +253,12 @@ impl Game<'_> {
     /// attacks on the weapon's cooldown, hopping for crits when asked. The
     /// behavior mirrors nxg-org/mineflayer-custom-pvp's sword module, mapped
     /// onto the client's own aim, movement and attack paths.
+    ///
+    /// Three play styles share the loop: **Neutral** keeps spacing (hit, step
+    /// out, re-enter) and crits; **Combo** stays in reach, W-taps every hit so
+    /// the knockback is small, waits out the hurt window and rides the
+    /// target's knockback back into range; **Adaptive** crits and presses
+    /// while healthy and drops back to neutral spacing when it takes damage.
     fn tick_sword_pvp(&mut self) {
         let enabled = self.mod_menu.registry.is_enabled("sword_pvp");
         let playing =
@@ -270,6 +276,49 @@ impl Game<'_> {
             return;
         }
 
+        // Every setting is read once, before anything is mutated: the
+        // registry borrow ends here and the rest of the tick is plain state.
+        let feat = self.mod_menu.registry.get_feature("sword_pvp");
+        let mode = feat.map_or(0, |f| f.get_enum_setting("combat_mode"));
+        let w_tap = feat.is_none_or(|f| f.get_bool_setting("w_tap"));
+        let hit_select = feat.is_none_or(|f| f.get_bool_setting("hit_select"));
+        let lead = feat.is_none_or(|f| f.get_bool_setting("lead"));
+        let lead_ticks = f64::from(
+            feat.map_or(2, |f| f.get_int_setting("lead_ticks"))
+                .clamp(0, 5),
+        );
+        let jump_reset = feat.is_none_or(|f| f.get_bool_setting("jump_reset"));
+        let auto_sword = feat.is_none_or(|f| f.get_bool_setting("auto_sword"));
+        let spacing_setting = feat.is_none_or(|f| f.get_bool_setting("spacing"));
+        let spacing_ticks = feat
+            .map_or(3, |f| f.get_int_setting("spacing_ticks"))
+            .clamp(1, 6);
+        let view_distance = feat
+            .map_or(12.0, |f| f64::from(f.get_float_setting("view_distance")))
+            .clamp(4.0, 32.0);
+        let smooth = feat.is_some_and(|f| f.get_enum_setting("aim_mode") == 1);
+        let aim_speed = feat
+            .map_or(0.35, |f| f.get_float_setting("aim_speed"))
+            .clamp(0.05, 1.0);
+        let reach = feat
+            .map_or(3.0, |f| f64::from(f.get_float_setting("reach")))
+            .clamp(1.0, 3.0);
+        let follow = feat.is_none_or(|f| f.get_bool_setting("follow"));
+        let too_close = feat
+            .map_or(2.5, |f| f64::from(f.get_float_setting("too_close")))
+            .clamp(1.0, 4.0);
+        let back_off_setting = feat.is_some_and(|f| f.get_bool_setting("back_off"));
+        let strafe_mode = feat.map_or(3, |f| f.get_enum_setting("strafe"));
+        let crit_mode = feat.map_or(1, |f| f.get_enum_setting("criticals"));
+        let cooldown_sync = feat.is_none_or(|f| f.get_bool_setting("cooldown_sync"));
+        let aps = feat
+            .map_or(10.0, |f| f.get_float_setting("aps"))
+            .clamp(1.0, 20.0);
+        let sprint_reset = feat.is_none_or(|f| f.get_bool_setting("sprint_reset"));
+        let sprint_reset_ticks = feat
+            .map_or(2, |f| f.get_int_setting("sprint_reset_ticks"))
+            .clamp(1, 6) as u64;
+
         // Ticks since the last damage taken.
         {
             let combat = &mut self.mod_menu.combat;
@@ -280,6 +329,7 @@ impl Game<'_> {
             self.mod_menu.combat.sword_pvp_since_hurt = 0;
         }
         self.mod_menu.combat.sword_pvp_last_health = health;
+        let since_hurt = self.mod_menu.combat.sword_pvp_since_hurt;
 
         let Some((p_pos, p_yaw, p_pitch, restricted, on_ground)) = self.player.as_ref().map(|p| {
             (
@@ -295,11 +345,6 @@ impl Game<'_> {
         };
 
         // Jump Reset: cut the knockback of the hit just taken.
-        let jump_reset = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .is_none_or(|f| f.get_bool_setting("jump_reset"));
         if hurt
             && jump_reset
             && on_ground
@@ -309,13 +354,6 @@ impl Game<'_> {
         {
             p.auto_jump_time = 1;
         }
-
-        let view_distance = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .map_or(12.0, |f| f64::from(f.get_float_setting("view_distance")))
-            .clamp(4.0, 32.0);
 
         // Keep the locked target while it is alive and close enough.
         let locked = self.mod_menu.combat.sword_pvp_target.and_then(|(i, id)| {
@@ -365,11 +403,7 @@ impl Game<'_> {
         };
 
         // Auto Sword: a sword in the hand is the one thing every hit needs.
-        if self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .is_none_or(|f| f.get_bool_setting("auto_sword"))
+        if auto_sword
             && !self.held().is_some_and(|s| (&*s.item).contains("sword"))
             && let Some(slot) = (0..9).find(|&slot| {
                 self.inventory
@@ -381,30 +415,30 @@ impl Game<'_> {
             self.selected = slot;
         }
 
-        // Aim at the target's hitbox centre.
+        // Aim at the target's hitbox centre, led by its velocity: the server
+        // sees the target a little behind, so a strafing player is met where
+        // they will be, kept on the near edge of the box.
         let Some(eye) = self.eye_position() else {
             self.sword_pvp_stop();
             return;
         };
         let bounds = self.mobs[index].bounds();
-        let aim = bounds.center();
-        let (want_yaw, want_pitch) = crate::mod_menu::combat::look_at(eye, [aim.x, aim.y, aim.z]);
-
-        let smooth = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .is_some_and(|f| f.get_enum_setting("aim_mode") == 1);
+        let center = bounds.center();
+        let (vel, target_hurt) = {
+            let m = &self.mobs[index];
+            ([m.velocity.x, m.velocity.y, m.velocity.z], m.hurt_time)
+        };
+        let mut aim = [center.x, center.y, center.z];
+        if lead && lead_ticks > 0.0 {
+            aim[0] += (vel[0] * lead_ticks).clamp(-0.35, 0.35);
+            aim[1] += (vel[1] * lead_ticks).clamp(-0.2, 0.2);
+            aim[2] += (vel[2] * lead_ticks).clamp(-0.35, 0.35);
+        }
+        let (want_yaw, want_pitch) = crate::mod_menu::combat::look_at(eye, aim);
         if smooth {
-            let speed = self
-                .mod_menu
-                .registry
-                .get_feature("sword_pvp")
-                .map_or(0.35, |f| f.get_float_setting("aim_speed"))
-                .clamp(0.05, 1.0);
             let dyaw = crate::mod_menu::combat::wrap_degrees(want_yaw - self.yaw);
-            self.yaw = crate::mod_menu::combat::wrap_degrees(self.yaw + dyaw * speed);
-            self.pitch = (self.pitch + (want_pitch - self.pitch) * speed).clamp(-90.0, 90.0);
+            self.yaw = crate::mod_menu::combat::wrap_degrees(self.yaw + dyaw * aim_speed);
+            self.pitch = (self.pitch + (want_pitch - self.pitch) * aim_speed).clamp(-90.0, 90.0);
         } else {
             self.yaw = want_yaw;
             self.pitch = want_pitch;
@@ -435,31 +469,16 @@ impl Game<'_> {
                 angle: 0.0,
             });
         }
-        let reach = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .map_or(3.0, |f| f64::from(f.get_float_setting("reach")))
-            .clamp(1.0, 3.0);
         let in_reach = dist <= reach && self.within_attack_range(&bounds);
 
-        let follow = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .is_none_or(|f| f.get_bool_setting("follow"));
-        let too_close = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .map_or(2.5, |f| f64::from(f.get_float_setting("too_close")))
-            .clamp(1.0, 4.0);
-        let back_off = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .is_some_and(|f| f.get_bool_setting("back_off"))
-            && self.mod_menu.combat.sword_pvp_since_hurt < 6;
+        // Adaptive presses while it is healthy and not just hit; it falls
+        // back to spacing for a moment when it takes damage or gets low.
+        let pressure = match mode {
+            1 => true,
+            2 => false,
+            _ => health > 8.0 && since_hurt > 6,
+        };
+        let back_off = back_off_setting && !pressure && since_hurt < 6;
         // Spacing: step back out of reach for a few ticks after a hit.
         let retreating = self.mod_menu.combat.sword_pvp_retreat_ticks > 0;
         if retreating {
@@ -468,12 +487,7 @@ impl Game<'_> {
         let forward = follow && !retreating && !back_off && dist > too_close;
 
         // Strafe: circle the target, pick random sides, or only while it is
-        // hitting us.
-        let strafe_mode = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .map_or(3, |f| f.get_enum_setting("strafe"));
+        // hitting us (pressure strafes all the time).
         let mut dir: i8 = 0;
         if strafe_mode > 0 && !retreating && dist <= reach + 3.0 {
             let nanos = std::time::SystemTime::now()
@@ -482,7 +496,7 @@ impl Game<'_> {
             match strafe_mode {
                 1 => {
                     // The side the target is not looking at.
-                    let to_me = crate::mod_menu::combat::look_at([aim.x, aim.y, aim.z], p_pos).0;
+                    let to_me = crate::mod_menu::combat::look_at([aim[0], aim[1], aim[2]], p_pos).0;
                     let diff = crate::mod_menu::combat::wrap_degrees(to_me - self.mobs[index].yaw);
                     dir = if diff < 0.0 { 1 } else { -1 };
                 }
@@ -495,7 +509,7 @@ impl Game<'_> {
                     dir = combat.sword_pvp_strafe;
                 }
                 _ => {
-                    if self.mod_menu.combat.sword_pvp_since_hurt <= 40 {
+                    if since_hurt <= 40 || pressure {
                         let combat = &mut self.mod_menu.combat;
                         if combat.sword_pvp_strafe_ticks <= 0 || combat.sword_pvp_strafe == 0 {
                             combat.sword_pvp_strafe_ticks = 5 + (nanos % 20) as i32;
@@ -512,7 +526,7 @@ impl Game<'_> {
             .sword_pvp_strafe_ticks
             .saturating_sub(1);
 
-        // Sprint, held off during a crit or a sprint reset.
+        // Sprint, held off during a crit, a W-tap or a sprint reset.
         let crit_running = self.mod_menu.combat.crit_active();
         let sprint_hold = self.mod_menu.combat.sword_pvp_sprint_hold();
         let want_sprint = forward && !crit_running && !sprint_hold && !restricted;
@@ -525,20 +539,9 @@ impl Game<'_> {
         self.sword_pvp_apply_keys(forward, retreating, dir < 0, dir > 0);
 
         // Attack on the weapon's cooldown (or the fixed rate when unsynced).
-        let cooldown_sync = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .is_none_or(|f| f.get_bool_setting("cooldown_sync"));
         let charged = if cooldown_sync {
             self.mod_attack_strength_scale() > 0.9
         } else {
-            let aps = self
-                .mod_menu
-                .registry
-                .get_feature("sword_pvp")
-                .map_or(10.0, |f| f.get_float_setting("aps"))
-                .clamp(1.0, 20.0);
             self.mod_menu
                 .combat
                 .last_attack_at
@@ -547,15 +550,30 @@ impl Game<'_> {
         if !in_reach || !charged || self.mod_menu.combat.clicks_held() {
             return;
         }
-        if self.mod_menu.registry.is_enabled("hit_select") && self.hit_select_holds(index) {
+        // Hit Select: a click inside the target's hurt window deals nothing,
+        // and waiting for it to close is what makes a combo land.
+        if (hit_select && target_hurt > 0)
+            || (self.mod_menu.registry.is_enabled("hit_select") && self.hit_select_holds(index))
+        {
             return;
         }
-        let crit_mode = self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .map_or(1, |f| f.get_enum_setting("criticals"));
-        if !self.sword_pvp_crit_gate(crit_mode) {
+
+        // Crits are the damage play; a W-tap is the pressure play. Close in,
+        // or just after taking a hit, the bot taps instead of jumping.
+        let crit_here = crit_mode > 0 && (crit_running || (dist > 2.2 && since_hurt > 10));
+        if crit_here {
+            if !self.sword_pvp_crit_gate(crit_mode) {
+                return;
+            }
+        } else if w_tap && self.player.as_ref().is_some_and(|p| p.sprinting) {
+            // Release sprint now. The server learns it from this tick's
+            // movement packet, which goes out after the attack packet, so the
+            // hit has to wait one tick to land as a W-tap.
+            if let Some(p) = self.player.as_mut() {
+                let _ = p.set_sprinting(false);
+            }
+            self.mod_menu.combat.sword_pvp_wtap_until =
+                Some(Instant::now() + Duration::from_millis(120));
             return;
         }
 
@@ -567,35 +585,25 @@ impl Game<'_> {
         }
         self.mod_menu.combat.note_attack(&self.mod_menu.registry);
         self.mod_menu.combat.sword_pvp_crit_started = None;
+        self.mod_menu.combat.sword_pvp_wtap_until = None;
 
-        if self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .is_none_or(|f| f.get_bool_setting("spacing"))
-        {
-            self.mod_menu.combat.sword_pvp_retreat_ticks = self
-                .mod_menu
-                .registry
-                .get_feature("sword_pvp")
-                .map_or(3, |f| f.get_int_setting("spacing_ticks"))
-                .clamp(1, 6);
+        // Spacing is the neutral-game tool; pressure keeps the bot on the
+        // target and follows the knockback instead.
+        if spacing_setting && !pressure {
+            self.mod_menu.combat.sword_pvp_retreat_ticks = spacing_ticks;
         }
 
-        if self
-            .mod_menu
-            .registry
-            .get_feature("sword_pvp")
-            .is_none_or(|f| f.get_bool_setting("sprint_reset"))
-        {
-            let ticks = self
-                .mod_menu
-                .registry
-                .get_feature("sword_pvp")
-                .map_or(2, |f| f.get_int_setting("sprint_reset_ticks"))
-                .clamp(1, 6) as u64;
+        if pressure {
+            // Stay in sprint so the bot rides the knockback back into reach.
+            if let Some(p) = self.player.as_mut()
+                && !p.sprinting
+                && !p.mobility_restricted
+            {
+                let _ = p.set_sprinting(true);
+            }
+        } else if sprint_reset {
             self.mod_menu.combat.sword_pvp_sprint_until =
-                Some(Instant::now() + Duration::from_millis(ticks * 50));
+                Some(Instant::now() + Duration::from_millis(sprint_reset_ticks * 50));
             if let Some(p) = self.player.as_mut() {
                 let _ = p.set_sprinting(false);
             }
@@ -697,6 +705,7 @@ impl Game<'_> {
         self.mod_menu.combat.sword_pvp_strafe_ticks = 0;
         self.mod_menu.combat.sword_pvp_retreat_ticks = 0;
         self.mod_menu.combat.sword_pvp_sprint_until = None;
+        self.mod_menu.combat.sword_pvp_wtap_until = None;
         self.mod_menu.combat.sword_pvp_crit_started = None;
         self.mod_menu.combat.sword_pvp_crit_skip_until = None;
     }

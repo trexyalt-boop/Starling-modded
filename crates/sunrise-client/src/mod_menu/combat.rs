@@ -82,6 +82,8 @@ pub struct CombatSystem {
     pub sword_pvp_crit_skip_until: Option<Instant>,
     /// Sprint reset after a bot hit: sprint stays released until this instant.
     pub sword_pvp_sprint_until: Option<Instant>,
+    /// W-tap before a bot hit: sprint stays released until this instant.
+    pub sword_pvp_wtap_until: Option<Instant>,
     /// The bot is driving movement; used to hand the keys back exactly once.
     pub sword_pvp_active: bool,
     /// Strafe direction: -1 left, 0 none, 1 right.
@@ -137,6 +139,7 @@ impl Default for CombatSystem {
             sword_pvp_crit_started: None,
             sword_pvp_crit_skip_until: None,
             sword_pvp_sprint_until: None,
+            sword_pvp_wtap_until: None,
             sword_pvp_active: false,
             sword_pvp_strafe: 0,
             sword_pvp_strafe_ticks: 0,
@@ -381,10 +384,13 @@ impl CombatSystem {
         self.crit_started.is_some() || self.sword_pvp_crit_started.is_some()
     }
 
-    /// The Sword PvP Bot's sprint reset is still open.
+    /// The Sword PvP Bot's sprint reset or W-tap release is still open.
     pub fn sword_pvp_sprint_hold(&self) -> bool {
         self.sword_pvp_sprint_until
             .is_some_and(|t| Instant::now() < t)
+            || self
+                .sword_pvp_wtap_until
+                .is_some_and(|t| Instant::now() < t)
     }
 
     /// Movement should not sprint this tick: a W-tap release, a crit
