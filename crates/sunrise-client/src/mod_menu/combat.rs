@@ -17,6 +17,22 @@ pub struct TargetCandidate {
     pub angle: f32,
 }
 
+/// What the Sword PvP Bot is doing this tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwordPvpState {
+    /// Closing the distance, out of reach.
+    #[default]
+    Approach,
+    /// In reach and charged: trading hits.
+    Trade,
+    /// The target cannot hit back: stay on it and press.
+    Pressure,
+    /// Just hit, or spacing: step out and reset.
+    Reset,
+    /// Low health: stay out of reach.
+    Disengage,
+}
+
 pub struct CombatSystem {
     pub last_attack_time: Instant,
     pub silent_aura_last_attack: Instant,
@@ -84,6 +100,19 @@ pub struct CombatSystem {
     pub sword_pvp_sprint_until: Option<Instant>,
     /// W-tap before a bot hit: sprint stays released until this instant.
     pub sword_pvp_wtap_until: Option<Instant>,
+    /// A W-tap release is done and the hit must go out next tick.
+    pub sword_pvp_wtap_pending: bool,
+    /// What the bot is doing this tick.
+    pub sword_pvp_state: SwordPvpState,
+    /// Ticks left of the target's post-swing window.
+    pub sword_pvp_target_swing_ticks: i32,
+    /// The target was swinging last tick, for the rising edge.
+    pub sword_pvp_target_was_swinging: bool,
+    /// Ticks since the target last swung, and its smoothed swing interval.
+    pub sword_pvp_enemy_swing_gap: i32,
+    pub sword_pvp_enemy_swing_avg: f32,
+    /// Throttles the sprint-jump used to close a gap.
+    pub sword_pvp_jump_at: Option<Instant>,
     /// The bot is driving movement; used to hand the keys back exactly once.
     pub sword_pvp_active: bool,
     /// Strafe direction: -1 left, 0 none, 1 right.
@@ -140,11 +169,18 @@ impl Default for CombatSystem {
             sword_pvp_crit_skip_until: None,
             sword_pvp_sprint_until: None,
             sword_pvp_wtap_until: None,
+            sword_pvp_wtap_pending: false,
+            sword_pvp_state: SwordPvpState::Approach,
+            sword_pvp_target_swing_ticks: 0,
+            sword_pvp_target_was_swinging: false,
+            sword_pvp_enemy_swing_gap: 0,
+            sword_pvp_enemy_swing_avg: 0.0,
+            sword_pvp_jump_at: None,
             sword_pvp_active: false,
             sword_pvp_strafe: 0,
             sword_pvp_strafe_ticks: 0,
             sword_pvp_retreat_ticks: 0,
-            sword_pvp_since_hurt: 0,
+            sword_pvp_since_hurt: 100,
             sword_pvp_last_health: 20.0,
         }
     }
