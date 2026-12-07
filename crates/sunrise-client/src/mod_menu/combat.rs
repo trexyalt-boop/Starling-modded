@@ -88,6 +88,8 @@ pub struct CombatSystem {
     pub sword_pvp_strafe: i8,
     /// Ticks left before the strafe direction is re-picked.
     pub sword_pvp_strafe_ticks: i32,
+    /// Ticks left of the step-back after a hit (spacing).
+    pub sword_pvp_retreat_ticks: i32,
     /// Ticks since the bot was last hurt.
     pub sword_pvp_since_hurt: i32,
     pub sword_pvp_last_health: f32,
@@ -138,6 +140,7 @@ impl Default for CombatSystem {
             sword_pvp_active: false,
             sword_pvp_strafe: 0,
             sword_pvp_strafe_ticks: 0,
+            sword_pvp_retreat_ticks: 0,
             sword_pvp_since_hurt: 0,
             sword_pvp_last_health: 20.0,
         }
