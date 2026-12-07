@@ -113,6 +113,13 @@ pub struct CombatSystem {
     pub sword_pvp_enemy_swing_avg: f32,
     /// Throttles the sprint-jump used to close a gap.
     pub sword_pvp_jump_at: Option<Instant>,
+    /// The locked target's recent hitbox centres, newest last (Backtrack).
+    pub sword_pvp_history: Vec<[f64; 3]>,
+    /// The entity the history belongs to; a new target clears it.
+    pub sword_pvp_history_id: u32,
+    /// Silent Aim: the rotation the server is told, while the camera stays
+    /// where the user left it.
+    pub silent_look: Option<(f32, f32)>,
     /// The bot is driving movement; used to hand the keys back exactly once.
     pub sword_pvp_active: bool,
     /// Strafe direction: -1 left, 0 none, 1 right.
@@ -176,6 +183,9 @@ impl Default for CombatSystem {
             sword_pvp_enemy_swing_gap: 0,
             sword_pvp_enemy_swing_avg: 0.0,
             sword_pvp_jump_at: None,
+            sword_pvp_history: Vec::new(),
+            sword_pvp_history_id: 0,
+            silent_look: None,
             sword_pvp_active: false,
             sword_pvp_strafe: 0,
             sword_pvp_strafe_ticks: 0,

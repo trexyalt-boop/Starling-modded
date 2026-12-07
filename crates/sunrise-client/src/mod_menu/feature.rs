@@ -530,7 +530,7 @@ impl FeatureRegistry {
                     "Only attack inside this distance.",
                     2.9,
                     1.0,
-                    3.0,
+                    4.0,
                     0.1,
                 ),
                 Setting::choice(
@@ -620,6 +620,32 @@ impl FeatureRegistry {
                     "Sprint Jump",
                     "Sprint-jump to close a long gap.",
                     true,
+                ),
+                Setting::bool(
+                    "silent_aim",
+                    "Silent Aim",
+                    "Aim without moving your camera: only the rotation sent to the server turns.",
+                    false,
+                ),
+                Setting::bool(
+                    "backtrack",
+                    "Backtrack",
+                    "Aim and hit at the target's position a few ticks ago. Only helps on servers with lag compensation.",
+                    false,
+                ),
+                Setting::int(
+                    "backtrack_ticks",
+                    "Backtrack Ticks",
+                    "How far behind the target to aim.",
+                    2,
+                    1,
+                    5,
+                ),
+                Setting::bool(
+                    "bypass_reach",
+                    "Bypass Reach Check",
+                    "Skip the client's own reach check; the server still enforces its own.",
+                    false,
                 ),
                 Setting::choice(
                     "criticals",

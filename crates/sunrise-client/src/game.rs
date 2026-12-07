@@ -5618,8 +5618,15 @@ impl Game<'_> {
         };
         player.nudge = nudge;
         player.mobility_restricted = blind;
-        player.yaw = self.yaw;
-        player.pitch = self.pitch;
+        // Silent Aim: the rotation the server is told may differ from the
+        // camera (the body still faces the bot's target).
+        let (yaw, pitch) = self
+            .mod_menu
+            .combat
+            .silent_look
+            .unwrap_or((self.yaw, self.pitch));
+        player.yaw = yaw;
+        player.pitch = pitch;
         player.auto_jump_enabled = self.settings.auto_jump;
         player.item_use_speed = item_use_speed;
         player.item_use_slows_sprint = item_use_slows_sprint;

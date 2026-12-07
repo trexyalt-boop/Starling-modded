@@ -287,11 +287,19 @@ impl Game<'_> {
             .map_or(3.4, |f| f64::from(f.get_float_setting("kite_distance")))
             .clamp(2.8, 5.0);
         let jump_approach = feat.is_none_or(|f| f.get_bool_setting("jump_approach"));
+        let silent_aim = feat.is_some_and(|f| f.get_bool_setting("silent_aim"));
+        let backtrack = feat.is_some_and(|f| f.get_bool_setting("backtrack"));
+        let backtrack_ticks = feat
+            .map_or(2, |f| f.get_int_setting("backtrack_ticks"))
+            .clamp(1, 5) as usize;
+        let bypass_reach = feat.is_some_and(|f| f.get_bool_setting("bypass_reach"));
         let ping_adaptive = feat.is_none_or(|f| f.get_bool_setting("ping_adaptive"));
         // The server's view of the fight is about one round trip old.
         let ping = f64::from(self.own_latency().unwrap_or(0).clamp(0, 500));
         let lead = feat.is_none_or(|f| f.get_bool_setting("lead"));
-        let lead_ticks = if ping_adaptive {
+        let lead_ticks = if backtrack {
+            0.0
+        } else if ping_adaptive {
             (ping / 50.0).round().clamp(1.0, 4.0)
         } else {
             f64::from(
@@ -314,11 +322,11 @@ impl Game<'_> {
             .clamp(0.05, 1.0);
         let reach_setting = feat
             .map_or(3.0, |f| f64::from(f.get_float_setting("reach")))
-            .clamp(1.0, 3.0);
+            .clamp(1.0, 4.0);
         // A laggy link means the target has moved by the time the hit is
         // checked, so edge hits are the first to miss.
         let reach = if ping_adaptive {
-            (3.0 - ping * 0.001).clamp(2.5, 3.0).min(reach_setting)
+            (reach_setting - ping * 0.001).clamp(2.5, 4.0)
         } else {
             reach_setting
         };
@@ -447,24 +455,66 @@ impl Game<'_> {
             let m = &self.mobs[index];
             ([m.velocity.x, m.velocity.y, m.velocity.z], m.hurt_time)
         };
-        let mut aim = [center.x, center.y, center.z];
+        // Backtrack: keep a short history and aim at where the target was.
+        let target_id = self.mobs[index].id;
+        {
+            let combat = &mut self.mod_menu.combat;
+            if combat.sword_pvp_history_id != target_id {
+                combat.sword_pvp_history.clear();
+                combat.sword_pvp_history_id = target_id;
+            }
+            combat
+                .sword_pvp_history
+                .push([center.x, center.y, center.z]);
+            if combat.sword_pvp_history.len() > 8 {
+                combat.sword_pvp_history.remove(0);
+            }
+        }
+        let base = if backtrack {
+            let combat = &self.mod_menu.combat;
+            let n = combat.sword_pvp_history.len();
+            let back = backtrack_ticks.min(n.saturating_sub(1));
+            combat
+                .sword_pvp_history
+                .get(n - 1 - back)
+                .copied()
+                .unwrap_or([center.x, center.y, center.z])
+        } else {
+            [center.x, center.y, center.z]
+        };
+        let mut aim = base;
         if lead && lead_ticks > 0.0 {
             aim[0] += (vel[0] * lead_ticks).clamp(-0.35, 0.35);
             aim[1] += (vel[1] * lead_ticks).clamp(-0.2, 0.2);
             aim[2] += (vel[2] * lead_ticks).clamp(-0.35, 0.35);
         }
         let (want_yaw, want_pitch) = crate::mod_menu::combat::look_at(eye, aim);
+        // Silent Aim turns the rotation the server is told and leaves the
+        // camera alone; the body still faces the target either way.
+        let (base_yaw, base_pitch) = self
+            .mod_menu
+            .combat
+            .silent_look
+            .unwrap_or((self.yaw, self.pitch));
+        let (mut yaw, mut pitch) = (base_yaw, base_pitch);
         if smooth {
-            let dyaw = crate::mod_menu::combat::wrap_degrees(want_yaw - self.yaw);
-            self.yaw = crate::mod_menu::combat::wrap_degrees(self.yaw + dyaw * aim_speed);
-            self.pitch = (self.pitch + (want_pitch - self.pitch) * aim_speed).clamp(-90.0, 90.0);
+            let dyaw = crate::mod_menu::combat::wrap_degrees(want_yaw - yaw);
+            yaw = crate::mod_menu::combat::wrap_degrees(yaw + dyaw * aim_speed);
+            pitch = (pitch + (want_pitch - pitch) * aim_speed).clamp(-90.0, 90.0);
         } else {
-            self.yaw = want_yaw;
-            self.pitch = want_pitch;
+            yaw = want_yaw;
+            pitch = want_pitch;
         }
-        if let Some(p) = self.player.as_mut() {
-            p.yaw = self.yaw;
-            p.pitch = self.pitch;
+        if silent_aim {
+            self.mod_menu.combat.silent_look = Some((yaw, pitch));
+        } else {
+            self.mod_menu.combat.silent_look = None;
+            self.yaw = yaw;
+            self.pitch = pitch;
+            if let Some(p) = self.player.as_mut() {
+                p.yaw = yaw;
+                p.pitch = pitch;
+            }
         }
 
         let dist = bounds
@@ -493,12 +543,12 @@ impl Game<'_> {
         // it arrives, not where it is drawn now.
         let server_ticks = (ping / 100.0).clamp(0.0, 3.0);
         let server_dist = {
-            let dx = center.x + vel[0] * server_ticks - eye[0];
-            let dy = center.y + vel[1] * server_ticks - eye[1];
-            let dz = center.z + vel[2] * server_ticks - eye[2];
+            let dx = base[0] + vel[0] * server_ticks - eye[0];
+            let dy = base[1] + vel[1] * server_ticks - eye[1];
+            let dz = base[2] + vel[2] * server_ticks - eye[2];
             (dx * dx + dy * dy + dz * dz).sqrt()
         };
-        let in_reach = server_dist <= reach && self.within_attack_range(&bounds);
+        let in_reach = server_dist <= reach && (bypass_reach || self.within_attack_range(&bounds));
 
         // Opponent model: their swing interval and whether they are falling
         // on us. A player who spams swings has a shorter window than the
@@ -873,6 +923,9 @@ impl Game<'_> {
         self.mod_menu.combat.sword_pvp_enemy_swing_gap = 0;
         self.mod_menu.combat.sword_pvp_enemy_swing_avg = 0.0;
         self.mod_menu.combat.sword_pvp_jump_at = None;
+        self.mod_menu.combat.sword_pvp_history.clear();
+        self.mod_menu.combat.sword_pvp_history_id = 0;
+        self.mod_menu.combat.silent_look = None;
         self.mod_menu.combat.sword_pvp_crit_started = None;
         self.mod_menu.combat.sword_pvp_crit_skip_until = None;
     }
