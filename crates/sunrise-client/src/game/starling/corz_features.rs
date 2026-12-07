@@ -760,7 +760,7 @@ impl Game<'_> {
         // hitting us (pressure strafes all the time). Circle keeps its side
         // until the target turns to face it.
         let mut dir: i8 = 0;
-        if strafe_mode > 0 && !retreating && dist <= reach + 3.0 {
+        if strafe_mode > 0 && !retreating && !away && dist <= reach + 3.0 {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
@@ -863,7 +863,7 @@ impl Game<'_> {
 
         // Spacing is the neutral-game tool; pressure keeps the bot on the
         // target and follows the knockback instead.
-        if spacing_setting && mode == 2 && !pressure {
+        if spacing_setting && mode == 2 && !pressure && !away {
             self.mod_menu.combat.sword_pvp_retreat_ticks = spacing_ticks;
         }
 
