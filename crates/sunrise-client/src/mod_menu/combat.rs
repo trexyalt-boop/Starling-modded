@@ -73,6 +73,24 @@ pub struct CombatSystem {
     pub last_ground: bool,
     /// Hotbar slot to return to when Auto Tool finishes a block.
     pub prev_tool_slot: Option<usize>,
+    // ---- Sword PvP Bot ----
+    /// The bot's locked target: (mob index, entity id), revalidated each tick.
+    pub sword_pvp_target: Option<(usize, u32)>,
+    /// The bot's own crit sequence: sprint released and a jump asked for.
+    pub sword_pvp_crit_started: Option<Instant>,
+    /// A crit that never found a fall: hits go out without one until this.
+    pub sword_pvp_crit_skip_until: Option<Instant>,
+    /// Sprint reset after a bot hit: sprint stays released until this instant.
+    pub sword_pvp_sprint_until: Option<Instant>,
+    /// The bot is driving movement; used to hand the keys back exactly once.
+    pub sword_pvp_active: bool,
+    /// Strafe direction: -1 left, 0 none, 1 right.
+    pub sword_pvp_strafe: i8,
+    /// Ticks left before the strafe direction is re-picked.
+    pub sword_pvp_strafe_ticks: i32,
+    /// Ticks since the bot was last hurt.
+    pub sword_pvp_since_hurt: i32,
+    pub sword_pvp_last_health: f32,
 }
 
 impl Default for CombatSystem {
@@ -113,6 +131,15 @@ impl Default for CombatSystem {
             last_attack_at: None,
             last_ground: true,
             prev_tool_slot: None,
+            sword_pvp_target: None,
+            sword_pvp_crit_started: None,
+            sword_pvp_crit_skip_until: None,
+            sword_pvp_sprint_until: None,
+            sword_pvp_active: false,
+            sword_pvp_strafe: 0,
+            sword_pvp_strafe_ticks: 0,
+            sword_pvp_since_hurt: 0,
+            sword_pvp_last_health: 20.0,
         }
     }
 }
@@ -348,14 +375,21 @@ impl CombatSystem {
     /// A crit sequence is running: sprint must stay released (the server
     /// decides the crit from the last movement it was sent) until the hit.
     pub fn crit_active(&self) -> bool {
-        self.crit_started.is_some()
+        self.crit_started.is_some() || self.sword_pvp_crit_started.is_some()
     }
 
-    /// Movement should not sprint this tick: a W-tap release or a crit
-    /// sequence is holding it off. Read by the local player's sprint tick so
-    /// the release reaches the server instead of being undone by the keys.
+    /// The Sword PvP Bot's sprint reset is still open.
+    pub fn sword_pvp_sprint_hold(&self) -> bool {
+        self.sword_pvp_sprint_until
+            .is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Movement should not sprint this tick: a W-tap release, a crit
+    /// sequence or the Sword PvP Bot's sprint reset is holding it off. Read by
+    /// the local player's sprint tick so the release reaches the server
+    /// instead of being undone by the keys.
     pub fn sprint_suppressed(&self) -> bool {
-        self.in_wtap() || self.crit_active()
+        self.in_wtap() || self.crit_active() || self.sword_pvp_sprint_hold()
     }
 
     /// Records a trail point at most every 60 ms.
