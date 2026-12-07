@@ -29,8 +29,6 @@ pub enum SwordPvpState {
     Pressure,
     /// Just hit, or spacing: step out and reset.
     Reset,
-    /// Low health: stay out of reach.
-    Disengage,
 }
 
 pub struct CombatSystem {
@@ -113,6 +111,16 @@ pub struct CombatSystem {
     pub sword_pvp_enemy_swing_avg: f32,
     /// Throttles the sprint-jump used to close a gap.
     pub sword_pvp_jump_at: Option<Instant>,
+    /// Ticks since the bot last attacked, for the stall watchdog.
+    pub sword_pvp_since_attack: i32,
+    /// Ticks of forced push after a stall.
+    pub sword_pvp_push_ticks: i32,
+    /// Consecutive attacks that took no health off the target.
+    pub sword_pvp_misses: i32,
+    /// Reach trimmed by missed hits (server reach/ping).
+    pub sword_pvp_reach_bias: f64,
+    /// Target health at the last bot attack, and when, for the miss check.
+    pub sword_pvp_attack_health: Option<(f32, Instant)>,
     /// The locked target's recent hitbox centres, newest last (Backtrack).
     pub sword_pvp_history: Vec<[f64; 3]>,
     /// The entity the history belongs to; a new target clears it.
@@ -183,6 +191,11 @@ impl Default for CombatSystem {
             sword_pvp_enemy_swing_gap: 0,
             sword_pvp_enemy_swing_avg: 0.0,
             sword_pvp_jump_at: None,
+            sword_pvp_since_attack: 0,
+            sword_pvp_push_ticks: 0,
+            sword_pvp_misses: 0,
+            sword_pvp_reach_bias: 0.0,
+            sword_pvp_attack_health: None,
             sword_pvp_history: Vec::new(),
             sword_pvp_history_id: 0,
             silent_look: None,

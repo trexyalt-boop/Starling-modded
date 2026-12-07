@@ -253,10 +253,10 @@ impl Game<'_> {
     /// attacks on the weapon's cooldown. The loop is a small state machine:
     /// **Approach** (sprint-jump to close), **Trade** (kite while the sword
     /// recharges, step in charged), **Pressure** (the target cannot hit back:
-    /// stay on it), **Reset** (just hit or spacing: step out) and
-    /// **Disengage** (low health: stay out of reach). Adaptive, Combo and
-    /// Neutral pick how often it presses; the target's own swings, jumps and
-    /// cooldown are read to time the trade.
+    /// stay on it) and **Reset** (just hit or spacing: step out). Adaptive,
+    /// Combo and Neutral pick how often it presses; the target's own swings,
+    /// jumps and cooldown are read to time the trade, and a stall watchdog
+    /// forces the bot back in rather than backing off forever.
     fn tick_sword_pvp(&mut self) {
         let enabled = self.mod_menu.registry.is_enabled("sword_pvp");
         let playing =
@@ -462,6 +462,11 @@ impl Game<'_> {
             if combat.sword_pvp_history_id != target_id {
                 combat.sword_pvp_history.clear();
                 combat.sword_pvp_history_id = target_id;
+                combat.sword_pvp_reach_bias = 0.0;
+                combat.sword_pvp_misses = 0;
+                combat.sword_pvp_attack_health = None;
+                combat.sword_pvp_since_attack = 0;
+                combat.sword_pvp_push_ticks = 0;
             }
             combat
                 .sword_pvp_history
@@ -548,7 +553,28 @@ impl Game<'_> {
             let dz = base[2] + vel[2] * server_ticks - eye[2];
             (dx * dx + dy * dy + dz * dz).sqrt()
         };
-        let in_reach = server_dist <= reach && (bypass_reach || self.within_attack_range(&bounds));
+        // A hit the server refused trims the reach: ping and server reach
+        // checks make the edge unreliable, so step in instead of whiffing.
+        let target_health = self.mobs[index].health;
+        if let Some((hp, at)) = self.mod_menu.combat.sword_pvp_attack_health
+            && at.elapsed() >= Duration::from_millis(400)
+        {
+            let combat = &mut self.mod_menu.combat;
+            if target_health + 0.05 < hp {
+                combat.sword_pvp_misses = 0;
+                combat.sword_pvp_reach_bias = (combat.sword_pvp_reach_bias - 0.05).max(0.0);
+            } else {
+                combat.sword_pvp_misses += 1;
+                if combat.sword_pvp_misses >= 2 {
+                    combat.sword_pvp_misses = 0;
+                    combat.sword_pvp_reach_bias = (combat.sword_pvp_reach_bias + 0.1).min(0.6);
+                }
+            }
+            combat.sword_pvp_attack_health = None;
+        }
+        let attack_reach = (reach - self.mod_menu.combat.sword_pvp_reach_bias).max(2.2);
+        let in_reach =
+            server_dist <= attack_reach && (bypass_reach || self.within_attack_range(&bounds));
 
         // Opponent model: their swing interval and whether they are falling
         // on us. A player who spams swings has a shorter window than the
@@ -602,10 +628,32 @@ impl Game<'_> {
             p.auto_jump_time = 1;
         }
 
+        // Stall watchdog: an AI that backs off forever is worse than one that
+        // trades badly. If no hit has gone out for two seconds while the
+        // target is close, force the bot back in and let the next hit through.
+        self.mod_menu.combat.sword_pvp_since_attack = self
+            .mod_menu
+            .combat
+            .sword_pvp_since_attack
+            .saturating_add(1);
+        if self.mod_menu.combat.sword_pvp_since_attack > 40 && dist <= reach + 1.5 {
+            self.mod_menu.combat.sword_pvp_push_ticks = 12;
+            self.mod_menu.combat.sword_pvp_since_attack = 0;
+        } else if self.mod_menu.combat.sword_pvp_since_attack > 60 {
+            // Three seconds without a hit is a bug, not a tactic: chase hard.
+            self.mod_menu.combat.sword_pvp_push_ticks = 20;
+            self.mod_menu.combat.sword_pvp_since_attack = 0;
+        }
+        let pushing = self.mod_menu.combat.sword_pvp_push_ticks > 0;
+        if pushing {
+            self.mod_menu.combat.sword_pvp_push_ticks -= 1;
+        }
+
         // Attack readiness, read before movement so the bot can kite while
         // the sword recharges.
+        let charge = self.mod_attack_strength_scale();
         let charged = if cooldown_sync {
-            self.mod_attack_strength_scale() > 0.9
+            charge > 0.9
         } else {
             self.mod_menu
                 .combat
@@ -618,35 +666,45 @@ impl Game<'_> {
         } else {
             0
         };
-        let ready = charged
-            && !self.mod_menu.combat.clicks_held()
-            && !(hit_select && target_hurt > hurt_lag)
-            && !(self.mod_menu.registry.is_enabled("hit_select") && self.hit_select_holds(index));
+        // Only this bot's own hurt-window wait holds a hit. Another module's
+        // click lock (Kill Aura's Hit Select) must not freeze the bot.
+        let hurt_blocked = !pushing
+            && ((hit_select && target_hurt > hurt_lag)
+                || (self.mod_menu.registry.is_enabled("hit_select")
+                    && self.hit_select_holds(index)));
+        let ready = charged && !hurt_blocked;
 
-        // The state machine. Low health leaves the trade; a hit or the
-        // spacing window resets; out of reach approaches; a target that
-        // cannot hit back is pressed; otherwise it is a trade.
+        // The state machine. A charged sword inside reach always fights: it
+        // presses when the target cannot answer and trades otherwise. Only a
+        // sword that cannot hit yet may reset, approach or wait. Low health
+        // never disengages in a sword duel with no healing: the bot only
+        // resets briefly and comes back in.
         let base_pressure = match mode {
             1 => true,
-            2 => false,
-            _ => health > 8.0 && since_hurt > 6,
+            2 => target_health <= 6.0,
+            _ => (health > 8.0 && since_hurt > 6) || target_health <= 6.0,
         };
-        let state = if mode != 1 && health <= 6.0 {
-            crate::mod_menu::combat::SwordPvpState::Disengage
+        let can_hit = in_reach && ready;
+        let state = if can_hit {
+            if their_window || base_pressure || pushing {
+                crate::mod_menu::combat::SwordPvpState::Pressure
+            } else {
+                crate::mod_menu::combat::SwordPvpState::Trade
+            }
         } else if (mode != 1 && since_hurt <= 2) || self.mod_menu.combat.sword_pvp_retreat_ticks > 0
         {
             crate::mod_menu::combat::SwordPvpState::Reset
         } else if !in_reach {
             crate::mod_menu::combat::SwordPvpState::Approach
-        } else if their_window || base_pressure {
-            crate::mod_menu::combat::SwordPvpState::Pressure
         } else {
             crate::mod_menu::combat::SwordPvpState::Trade
         };
         self.mod_menu.combat.sword_pvp_state = state;
         let pressure = state == crate::mod_menu::combat::SwordPvpState::Pressure;
 
-        let back_off = back_off_setting && !pressure && since_hurt < 6;
+        // Backing off only matters while the sword is still charging: a
+        // charged hit is always worth taking over the target's combo.
+        let back_off = back_off_setting && !ready && !pressure && !pushing && since_hurt < 6;
         // Spacing: step back out of reach for a few ticks after a hit.
         let retreating = self.mod_menu.combat.sword_pvp_retreat_ticks > 0;
         if retreating {
@@ -654,27 +712,35 @@ impl Game<'_> {
         }
         // Kite: step out while the sword recharges, step back in charged.
         // Standing in reach with an empty cooldown is a free hit taken.
+        // Is the target running away? Then kiting is wrong and the chase
+        // should jump more often.
+        let away = vel[0] * (center.x - p_pos[0]) + vel[2] * (center.z - p_pos[2]) > 0.01;
+        // Kite only while the sword is well short of ready; from about half a
+        // charge the bot walks back in so the hit lands on time.
         let kiting = kite
             && state == crate::mod_menu::combat::SwordPvpState::Trade
             && !ready
+            && !pushing
+            && charge < 0.55
+            && !away
             && !restricted
             && dist <= reach + 0.6
             && dist < kite_distance;
-        let backing = retreating
-            || state == crate::mod_menu::combat::SwordPvpState::Reset
-            || (state == crate::mod_menu::combat::SwordPvpState::Disengage
-                && dist < kite_distance + 0.8)
-            || kiting;
-        let forward = follow
-            && !backing
-            && !back_off
-            && dist > too_close
-            && state != crate::mod_menu::combat::SwordPvpState::Disengage;
+        // Step out of a falling crit, and out of point-blank while the
+        // sword is still charging.
+        let dodging = !pushing
+            && !ready
+            && ((enemy_falling && dist < reach + 0.6) || (dist < 1.3 && charge > 0.35));
+        let backing = (!pushing && state == crate::mod_menu::combat::SwordPvpState::Reset)
+            || retreating
+            || kiting
+            || dodging;
+        let forward = follow && !backing && !back_off && dist > too_close;
 
         // Sprint-jump to close a long gap; never inside reach.
         if jump_approach
             && state == crate::mod_menu::combat::SwordPvpState::Approach
-            && dist > 4.0
+            && dist > if away { 3.0 } else { 4.0 }
             && on_ground
             && !restricted
             && !self.mod_menu.combat.crit_active()
@@ -754,11 +820,7 @@ impl Game<'_> {
         // state all agree; readiness was read before movement for kiting.
         if !in_reach
             || !ready
-            || matches!(
-                state,
-                crate::mod_menu::combat::SwordPvpState::Reset
-                    | crate::mod_menu::combat::SwordPvpState::Disengage
-            )
+            || (state == crate::mod_menu::combat::SwordPvpState::Reset && !pushing)
         {
             return;
         }
@@ -793,6 +855,8 @@ impl Game<'_> {
             self.swing_arm();
         }
         self.mod_menu.combat.note_attack(&self.mod_menu.registry);
+        self.mod_menu.combat.sword_pvp_attack_health = Some((target_health, Instant::now()));
+        self.mod_menu.combat.sword_pvp_since_attack = 0;
         self.mod_menu.combat.sword_pvp_crit_started = None;
         self.mod_menu.combat.sword_pvp_wtap_until = None;
         self.mod_menu.combat.sword_pvp_wtap_pending = false;
@@ -925,6 +989,11 @@ impl Game<'_> {
         self.mod_menu.combat.sword_pvp_jump_at = None;
         self.mod_menu.combat.sword_pvp_history.clear();
         self.mod_menu.combat.sword_pvp_history_id = 0;
+        self.mod_menu.combat.sword_pvp_since_attack = 0;
+        self.mod_menu.combat.sword_pvp_push_ticks = 0;
+        self.mod_menu.combat.sword_pvp_misses = 0;
+        self.mod_menu.combat.sword_pvp_reach_bias = 0.0;
+        self.mod_menu.combat.sword_pvp_attack_health = None;
         self.mod_menu.combat.silent_look = None;
         self.mod_menu.combat.sword_pvp_crit_started = None;
         self.mod_menu.combat.sword_pvp_crit_skip_until = None;
