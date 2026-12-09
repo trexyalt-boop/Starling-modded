@@ -34,6 +34,7 @@ impl Game<'_> {
         self.tick_storage_cache();
         self.tick_trails_and_rings();
         self.tick_movement();
+        self.tick_uhc_bot();
         self.tick_sword_pvp();
         self.tick_auto_pot_xp();
         self.tick_auto_clicker();
@@ -259,6 +260,15 @@ impl Game<'_> {
     /// forces the bot back in rather than backing off forever.
     fn tick_sword_pvp(&mut self) {
         let enabled = self.mod_menu.registry.is_enabled("sword_pvp");
+        // The UHC Bot's emergencies (fire, a fall, a gapple) own the tick. The
+        // keys are left as they are: the UHC Bot overrides them itself, and a
+        // stop here would hand input back over them.
+        if self.mod_menu.combat.uhc_busy {
+            if !enabled {
+                self.sword_pvp_stop();
+            }
+            return;
+        }
         let playing =
             self.screen == Screen::Playing && !self.spectator() && self.container.is_none();
         if !enabled || !playing {

@@ -139,6 +139,27 @@ pub struct CombatSystem {
     /// Ticks since the bot was last hurt.
     pub sword_pvp_since_hurt: i32,
     pub sword_pvp_last_health: f32,
+    // ---- UHC Bot ----
+    /// The UHC action in progress (see `uhc_bot.rs`); 0 is none.
+    pub uhc_action: u8,
+    /// Ticks the current UHC action has been running or waiting.
+    pub uhc_ticks: i32,
+    /// The UHC bot's locked target: (mob index, entity id).
+    pub uhc_target: Option<(usize, u32)>,
+    /// Where a UHC bucket was emptied, for the pick-up.
+    pub uhc_place_pos: Option<[i32; 3]>,
+    /// Throttles the lava/cobweb trap.
+    pub uhc_trap_at: Option<Instant>,
+    /// Throttles the shield-break axe hit.
+    pub uhc_shield_at: Option<Instant>,
+    /// Throttles the hotbar/armor upkeep clicks.
+    pub uhc_inv_at: Option<Instant>,
+    /// An emergency action owns the tick; the Sword PvP Bot yields.
+    pub uhc_busy: bool,
+    /// The bot is holding the movement keys.
+    pub uhc_keys_active: bool,
+    /// The bot forced `key.use` down and must release it.
+    pub uhc_use_held: bool,
 }
 
 impl Default for CombatSystem {
@@ -205,6 +226,16 @@ impl Default for CombatSystem {
             sword_pvp_retreat_ticks: 0,
             sword_pvp_since_hurt: 100,
             sword_pvp_last_health: 20.0,
+            uhc_action: 0,
+            uhc_ticks: 0,
+            uhc_target: None,
+            uhc_place_pos: None,
+            uhc_trap_at: None,
+            uhc_shield_at: None,
+            uhc_inv_at: None,
+            uhc_busy: false,
+            uhc_keys_active: false,
+            uhc_use_held: false,
         }
     }
 }

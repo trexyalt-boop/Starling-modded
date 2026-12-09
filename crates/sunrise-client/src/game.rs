@@ -1408,6 +1408,8 @@ mod native_hooks;
 // Starling's own game modules (game/starling/): Sunrise names each of its modules here, so these are named too.
 #[path = "game/starling/build_mining.rs"]
 mod build_mining;
+#[path = "game/starling/uhc_bot.rs"]
+mod uhc_bot;
 // Corz: the module bodies live in this file, out of game.rs.
 #[path = "game/starling/corz_features.rs"]
 mod corz_features;
