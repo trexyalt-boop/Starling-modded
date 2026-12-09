@@ -307,7 +307,7 @@ impl Game<'_> {
     }
 
     fn uhc_step_extinguish_pickup(&mut self) -> bool {
-        let mut ticks = self.mod_menu.combat.uhc_ticks;
+        let ticks = self.mod_menu.combat.uhc_ticks;
         if ticks > 0 {
             self.mod_menu.combat.uhc_ticks = ticks - 1;
             // Stay busy down to zero, so no other action starts before the
@@ -464,7 +464,8 @@ impl Game<'_> {
             return (false, true);
         };
         let (dx, dz) = (t_pos[0] - pos[0], t_pos[2] - pos[1]);
-        let (sin, cos) = (self.yaw.to_radians().sin(), self.yaw.to_radians().cos());
+        let yaw = f64::from(self.yaw);
+        let (sin, cos) = (yaw.to_radians().sin(), yaw.to_radians().cos());
         // The local forward is (-sin, cos); the target direction is (dx, dz).
         let dot = dx * -sin + dz * cos;
         if away {
@@ -621,8 +622,8 @@ impl Game<'_> {
             return false;
         };
         let raised = m.extra.using_item > 0;
-        let off = m.off_hand_id() == Some("minecraft:shield");
-        let main = m.main_hand_id() == Some("minecraft:shield");
+        let off = m.extra.off_hand_id() == Some("minecraft:shield");
+        let main = m.extra.main_hand_id() == Some("minecraft:shield");
         (off || main) && raised
     }
 
@@ -895,13 +896,13 @@ impl Game<'_> {
             pos[2].floor() as i32,
         ];
         let state = self.world.block(at[0], at[1], at[2]);
-        let name = &*self.facts.get(state).name;
+        let name = &*self.res.core.facts.get(state).name;
         name.contains("water")
     }
 
     fn uhc_block_air(&self, at: [i32; 3]) -> bool {
         let state = self.world.block(at[0], at[1], at[2]);
-        self.facts.is_air(state)
+        self.res.core.facts.is_air(state)
     }
 
     fn uhc_block_solid(&self, at: [i32; 3]) -> bool {
@@ -1044,7 +1045,8 @@ impl Game<'_> {
 
     fn uhc_locked_info(&self) -> Option<(usize, [f64; 3], [f64; 3], f32)> {
         let (index, _) = self.mod_menu.combat.uhc_target?;
-        Some(self.uhc_mob_info(index))
+        let (pos, _ground, vel, health) = self.uhc_mob_info(index);
+        Some((index, pos, vel, health))
     }
 
     fn uhc_mob_info(&self, index: usize) -> ([f64; 3], bool, [f64; 3], f32) {
