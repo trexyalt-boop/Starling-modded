@@ -326,7 +326,7 @@ impl Game<'_> {
         let Some(index) = target else {
             return self.uhc_start_gapple(cfg);
         };
-        let Some((t_pos, _g, vel, _h)) = self.uhc_locked_info() else {
+        let Some((_i, t_pos, vel, _h)) = self.uhc_locked_info() else {
             return false;
         };
         let Some(pos) = self
@@ -1298,7 +1298,8 @@ impl Game<'_> {
 
     fn uhc_settled(&self, index: usize) -> bool {
         self.mobs.get(index).is_some_and(|m| {
-            m.ground.on_ground && m.velocity.x * m.velocity.x + m.velocity.z * m.velocity.z <= 0.02
+            m.ground.on_ground
+                && m.velocity.x * m.velocity.x + m.velocity.z * m.velocity.z <= 0.0169
         })
     }
 

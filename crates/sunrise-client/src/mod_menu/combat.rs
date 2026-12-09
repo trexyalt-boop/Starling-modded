@@ -150,6 +150,8 @@ pub struct CombatSystem {
     pub uhc_place_pos: Option<[i32; 3]>,
     /// Throttles the lava/cobweb trap.
     pub uhc_trap_at: Option<Instant>,
+    /// Throttles the arrow-cover block.
+    pub uhc_cover_at: Option<Instant>,
     /// Throttles the shield-break axe hit.
     pub uhc_shield_at: Option<Instant>,
     /// Throttles the hotbar/armor upkeep clicks.
@@ -231,6 +233,7 @@ impl Default for CombatSystem {
             uhc_target: None,
             uhc_place_pos: None,
             uhc_trap_at: None,
+            uhc_cover_at: None,
             uhc_shield_at: None,
             uhc_inv_at: None,
             uhc_busy: false,
