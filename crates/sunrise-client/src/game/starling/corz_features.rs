@@ -585,6 +585,16 @@ impl Game<'_> {
         let attack_reach = (reach - self.mod_menu.combat.sword_pvp_reach_bias).max(2.2);
         let in_reach =
             server_dist <= attack_reach && (bypass_reach || self.within_attack_range(&bounds));
+        // Corz/WaveDog: a hit needs a clear eye ray to the body, not just the
+        // right distance. A wall between the two is not a reach problem.
+        let line_clear = self.eye_position().is_some_and(|eye| {
+            let (dx, dy, dz) = (center.x - eye[0], center.y - eye[1], center.z - eye[2]);
+            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+            len < 0.05 || {
+                let dir = [dx / len, dy / len, dz / len];
+                self.clip_ray(eye, dir, (len - 0.15).max(0.0)).is_none()
+            }
+        });
 
         // Opponent model: their swing interval and whether they are falling
         // on us. A player who spams swings has a shorter window than the
@@ -694,7 +704,7 @@ impl Game<'_> {
             2 => target_health <= 6.0,
             _ => (health > 8.0 && since_hurt > 6) || target_health <= 6.0,
         };
-        let can_hit = in_reach && ready;
+        let can_hit = in_reach && ready && line_clear;
         let state = if can_hit {
             if their_window || base_pressure || pushing {
                 crate::mod_menu::combat::SwordPvpState::Pressure
@@ -829,6 +839,7 @@ impl Game<'_> {
         // Attack only when the charge, the hurt window, the reach and the
         // state all agree; readiness was read before movement for kiting.
         if !in_reach
+            || !line_clear
             || !ready
             || (state == crate::mod_menu::combat::SwordPvpState::Reset && !pushing)
         {

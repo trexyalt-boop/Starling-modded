@@ -832,6 +832,12 @@ impl FeatureRegistry {
                     true,
                 ),
                 Setting::bool(
+                    "shield_block",
+                    "Shield Block Arrows",
+                    "Off-hand shield: raise it while an arrow is drawn at you from range.",
+                    true,
+                ),
+                Setting::bool(
                     "bow",
                     "Bow Pressure",
                     "Beyond the bow range, charge and fire a leaded, drop-compensated arrow.",
